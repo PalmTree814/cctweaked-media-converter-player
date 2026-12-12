@@ -19,7 +19,7 @@
   <a href="#-how-it-works">How It Works</a> •
   <a href="#-supported-formats">Formats</a> •
   <a href="#-quick-start">Quick Start</a> •
-  <a href="#-cctweaked-setup">CC:Tweaked Setup</a> •
+  <a href="#-cctweaked-setup--wiring-guide">CC:Tweaked Setup</a> •
   <a href="#-controls--commands">Controls</a> •
   <a href="#-license--legal">Legal</a>
 </p>
@@ -100,28 +100,46 @@ python cc_media_converter.py
 
 ---
 
-## 🖥️ CC:Tweaked Setup
+## 🖥️ CC:Tweaked Setup & Wiring Guide
 
-1. In Minecraft, place an **Advanced Computer** connected to a large **Advanced Monitor** (recommended `8×6` blocks or larger).
-2. Attach one or more **Speakers** (or a **Wireless Modem** for remote audio streaming).
-3. Copy `computercraft/startup.lua` into your computer's folder in your world save:
+### 1. Main Media Player (Required)
+
+1. Place an **Advanced Computer** and build a large **Advanced Monitor** wall (recommended `8×6` blocks, or any custom size from `1×1` to `32×32` matching the width/height set in the converter).
+2. Connect the monitor to the computer either directly (touching a side) or via **Wired Modems + Networking Cable** (right-click each Wired Modem so its ring turns red).
+3. Copy `computercraft/startup.lua` into the computer's save folder:
    ```text
-   <minecraft-save>/computercraft/computer/<computer_id>/startup.lua
+   <minecraft-save>/computercraft/computer/<player_id>/startup.lua
    ```
-4. Reboot the computer in Minecraft. Whenever you convert new files into that folder, tap **`REFRESH`** on the monitor to update the playlist.
+4. Reboot the computer (`reboot`). Whenever you convert new files into that folder, tap **`REFRESH`** on the monitor to reload the playlist.
 
-<details>
-<summary><strong>Optional 3-Strip Ambilight / Rainbow LED Setup</strong></summary>
+### 2. Audio Setup — Local Speakers or Wireless Multi-Speaker Nodes
 
-Attach three extra narrow Advanced Monitors around your main screen with these peripheral names:
+You can play audio either directly from the main computer or wirelessly across multiple speaker computers around your room (all kept in sync on modem channel **`4242`**):
 
-- `monitor_0` — Left strip
-- `monitor_1` — Right strip
-- `monitor_2` — Top strip
+- **Option A — Direct / Wired Speakers:**
+  Attach one or more **Speakers** directly to the main player computer (or connect them to the same Wired Modem network). No extra computer needed.
+- **Option B — Wireless Speaker Computer (`computercraft/speaker_startup.lua`):**
+  1. Attach a **Wireless Modem** or **Ender Modem** to the main player computer.
+  2. Anywhere in range (or anywhere in the world/dimensions with Ender Modems), place a **Computer** (standard or Advanced) with:
+     - a **Wireless Modem** or **Ender Modem** on one side, and
+     - one or more **Speakers** attached directly or via Wired Modems + Networking Cable.
+  3. Copy `computercraft/speaker_startup.lua` into that speaker computer's save folder as `startup.lua`:
+     ```text
+     <minecraft-save>/computercraft/computer/<speaker_id>/startup.lua
+     ```
+  4. Run `reboot` on the speaker computer. It opens channel **`4242`** and prints `Wireless Speaker #<id> ready (ch 4242, Nx speaker)...`.
+  5. You can place **multiple** wireless speaker computers (e.g., left/right of the screen or around a room) — the main player sends synchronized `prep` / `go` / `chunk` / `vol` / `stop` / `reboot` packets to all of them simultaneously.
 
-The player automatically detects them and samples the edges of the main screen in real time (**Ambilight** mode), or cycles a smooth **Rainbow** gradient. Toggle between `AMBI`, `RAINBOW`, and `OFF` using the purple `[LED:...]` button on the monitor.
+### 3. Optional 3-Strip Ambilight / Rainbow LEDs
 
-</details>
+1. Place three narrow **Advanced Monitors** around your main screen (leave a 1-block gap or separate them so they don't merge into the main monitor):
+   - **Left strip** — vertical `1×H` monitor along the left edge (default peripheral name `monitor_0`)
+   - **Right strip** — vertical `1×H` monitor along the right edge (default peripheral name `monitor_1`)
+   - **Top strip** — horizontal `W×1` monitor along the top edge (default peripheral name `monitor_2`)
+2. Connect all three strip monitors to the main player computer using **Wired Modems + Networking Cable** (make sure every Wired Modem is turned **on** / red).
+3. The player always picks the **largest** connected monitor as the main screen, then binds the strips by `monitor_0` / `monitor_1` / `monitor_2` — or automatically falls back to any other connected monitors by shape (horizontal → `top`, vertical → `left` / `right`) and re-initializes them automatically if a peripheral is reconnected or resized.
+4. Check the yellow status line in the main computer's terminal (`LED: AMBILIGHT (L:... T:... R:...)`) to verify all strips were detected.
+5. Tap the purple **`[LED:...]`** button on the monitor (or type `led`, `led ambilight`, `led rainbow`, `led off`) to switch between real-time **Ambilight**, **Rainbow**, and **OFF**.
 
 ---
 
