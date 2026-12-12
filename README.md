@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="CC Media Converter & In-Game Lua Player Banner" width="100%" />
+  <img src="assets/banner.svg?v=2" alt="CC Media Converter & In-Game Lua Player Banner" width="100%" />
 </p>
 
 <p align="center">
@@ -85,7 +85,7 @@ python cc_media_converter.py
 ```
 
 - Pick a local file, paste a YouTube/media URL, or press **`Ctrl+V`** (or click **Clipboard**) to import an image, path, or link directly.
-- Set **Output folder** to your Minecraft world's CC:Tweaked computer folder (e.g., `.../saves/<World>/computercraft/computer/<id>`).
+- Set **Output folder** to your Minecraft world's CC:Tweaked computer folder (e.g., `.../saves/<World>/computercraft/computer/<id>`). The selected folder is automatically remembered between launches (`%APPDATA%\CCMediaConverter\settings.json`).
 - Click **In-Game Preview** to test a 5-second clip (with real DFPWM audio) or **Convert** to export.
 
 <details>
