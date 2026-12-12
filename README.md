@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/PalmTree814/cctweaked-media-converter-player/releases/latest"><img src="https://img.shields.io/github/v/release/PalmTree814/cctweaked-media-converter-player?style=for-the-badge&color=22c55e&label=Download" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=for-the-badge" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Lua-CC%3ATweaked-eab308?style=for-the-badge&logo=lua&logoColor=white" alt="CC:Tweaked Lua" />
@@ -67,17 +68,18 @@
 
 ## 🚀 Quick Start
 
-### 1. Install Dependencies
+### Option A: Ready-to-Use Download (Windows — No Python Required)
+
+1. Go to the **[Latest Release](https://github.com/PalmTree814/cctweaked-media-converter-player/releases/latest)**.
+2. Download **`CCMediaConverter.exe`** (desktop converter) and **`startup.lua`** (CC:Tweaked player).
+3. Double-click **`CCMediaConverter.exe`** to start converting right away, and drop **`startup.lua`** into your CC:Tweaked computer folder.
+
+### Option B: Run from Python Source
 
 Requires **Python 3.10+** (Windows is recommended for native `winmm` audio preview and dark titlebar).
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. Launch the Converter
-
-```bash
 python cc_media_converter.py
 ```
 
