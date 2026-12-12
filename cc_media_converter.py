@@ -1361,9 +1361,23 @@ def apply_dark_titlebar(win: tk.Misc) -> None:
         pass
 
 
+def _apply_window_icon(win: tk.Misc) -> None:
+    try:
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        ico = base / "assets" / "icon.ico"
+        if ico.is_file():
+            if isinstance(win, tk.Tk):
+                win.iconbitmap(default=str(ico))
+            else:
+                win.iconbitmap(str(ico))
+    except Exception:
+        pass
+
+
 def style_dark_window(win: tk.Misc) -> None:
     win.configure(bg=DARK["bg"])
     apply_dark_titlebar(win)
+    _apply_window_icon(win)
 
 
 def style_dark_scale(scale: tk.Scale, bg: str | None = None) -> None:
