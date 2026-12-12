@@ -1,70 +1,158 @@
-# CC Media Converter & Player (CC:Tweaked)
+<p align="center">
+  <img src="assets/banner.svg" alt="CC Media Converter & In-Game Lua Player Banner" width="100%" />
+</p>
 
-A desktop media converter and in-game Lua media player for the **CC:Tweaked** Minecraft mod. Convert videos, GIFs, images, audio files, clipboard items, or URLs into high-resolution CC:Tweaked teletext graphics (`.bin` / `.dat`) and `.dfpwm` audio, preview how they will look and sound before copying, and play them on an Advanced Monitor in Minecraft.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=for-the-badge" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/Lua-CC%3ATweaked-eab308?style=for-the-badge&logo=lua&logoColor=white" alt="CC:Tweaked Lua" />
+  <img src="https://img.shields.io/badge/Platform-Windows-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" />
+</p>
 
-## Features
+<p align="center">
+  <strong>Convert videos, GIFs, images, audio, and URLs into high-resolution CC:Tweaked teletext graphics &amp; DFPWM audio — and play them on an Advanced Monitor in Minecraft.</strong>
+</p>
 
-### Desktop Converter (`cc_media_converter.py`)
-- **Video to `.bin` + `.dfpwm`**: 328x243 teletext resolution (`164x81` chars @ 20 FPS) with optional per-frame 16-color palette or compact global palette.
-- **GIF & Image to `.dat`**: Supports `16x12` (`334x166` chars) and `8x6` (`164x81` chars) monitor sizes.
-- **Audio to `.dfpwm`**: 48 kHz mono DFPWM encoding with configurable denoising (`Strong`, `Medium`, `Off`) and volume normalization (`Auto`, `0 dB`, `+6 dB`, `+12 dB`, `+18 dB`).
-- **Flexible Inputs**: Local files, clipboard paste (`Ctrl+V` / images, file paths, or URLs), and URL downloads via `yt-dlp`.
-- **Quality Controls & Presets**: `Best` (K-means + Bayer), `Fast` (Octree), and `Small file` (global palette), plus color saturation boost and start/end video trimming.
-- **In-Game Preview**: Built-in preview player showing the exact 16-color teletext rendering, live palette bar, and DFPWM audio playback on Windows.
+<p align="center">
+  <a href="#-at-a-glance">Preview</a> •
+  <a href="#-how-it-works">How It Works</a> •
+  <a href="#-supported-formats">Formats</a> •
+  <a href="#-quick-start">Quick Start</a> •
+  <a href="#-cctweaked-setup">CC:Tweaked Setup</a> •
+  <a href="#-controls--commands">Controls</a> •
+  <a href="#-license--legal">Legal</a>
+</p>
 
-### CC:Tweaked Player (`computercraft/startup.lua`)
-- **Touchscreen Monitor UI**: Paginated media list with type badges (`[VIDEO+AUDIO]`, `[VIDEO]`, `[GIF]`, `[IMAGE]`, `[AUDIO]`), volume controls, LED mode toggle, and `[REFRESH]` button.
-- **Terminal Interface**: Scrollable list with mouse click, arrow keys, or typed commands (`vol 1.5`, `led`, `led ambilight`, `led rainbow`, `led off`, `refresh`, or file name/number).
-- **Optional Ambilight & Rainbow LED Strips**: Automatically drives side/top monitor strips (`monitor_0`, `monitor_1`, `monitor_2`) with real-time Ambilight sampling or a rainbow cycle.
-- **Wireless Audio & Remote Control**: Supports attached speakers or wireless modem streaming (`channel 4242` audio, `channel 4243` control).
+---
 
-## Requirements
+## ✨ At a Glance
 
-- **Desktop Converter**: Python 3.10+ (Windows recommended for native `winmm` audio preview and dark titlebar).
-- **Minecraft**: CC:Tweaked mod with an **Advanced Computer**, an **Advanced Monitor** (recommended 8x6 or larger), and optional **Speaker(s)** / **Wireless Modem**.
+<p align="center">
+  <img src="assets/gui-preview.svg" alt="Desktop Converter GUI and CC:Tweaked Monitor Player UI" width="100%" />
+</p>
 
-## Installation
+- **328×243 Teletext Video @ 20 FPS** with optional per-frame 16-color palettes (`K-means`, `MedianCut`, or `Octree`) and `Bayer` dithering.
+- **48 kHz DFPWM Audio** with built-in denoising (`Strong`, `Medium`, `Off`) and dynamic volume normalization (`Auto`, `0 dB` to `+18 dB`).
+- **Live In-Game Preview** on desktop so you can inspect the exact 16-color teletext rendering, live palette strip, and DFPWM audio before launching Minecraft.
+- **Touchscreen + Terminal Lua Player** (`computercraft/startup.lua`) with pagination, volume buttons, wireless audio/control channels, and optional **3-strip Ambilight / Rainbow LEDs**.
 
-1. Clone or download this repository.
-2. Install Python dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Run the converter:
-   ```bash
-   python cc_media_converter.py
-   ```
+---
 
-### Optional Environment Variables
-- `CC_OUTPUT_DIR`: Default output folder (for example, your Minecraft save's `computercraft/computer/<id>` folder). Defaults to `./output`.
-- `CC_POCKET_DIR`: Optional Pocket Computer folder to automatically link/copy newly converted `.dfpwm` audio files when saving to `CC_OUTPUT_DIR`.
+## 🔄 How It Works
 
-## CC:Tweaked Setup
+<p align="center">
+  <img src="assets/pipeline.svg" alt="4-Step Media Conversion Pipeline" width="100%" />
+</p>
 
-1. Place an **Advanced Computer** connected to a large **Advanced Monitor** (and optionally **Speakers** or a **Wireless Modem**).
-2. Copy `computercraft/startup.lua` into your computer's folder in your Minecraft world save:
+---
+
+## 📦 Supported Formats
+
+| Source Type | Input Formats | Output Files | Resolution / Audio Spec | In-Game Badge |
+| :--- | :--- | :--- | :--- | :--- |
+| **Video** | `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, URLs | `name.bin` + `name.dfpwm` | `328×243` px (`164×81` chars) @ 20 FPS + 48 kHz mono | `[VIDEO+AUDIO]` / `[VIDEO]` |
+| **Animated GIF** | `.gif`, direct GIF URLs | `name.dat` | `328×243` px (`164×81` chars), shared 16-color palette | `[GIF]` |
+| **Static Image** | `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, Clipboard | `name.dat` | `16×12` (`668×498` px) or `8×6` (`328×243` px) | `[IMAGE]` |
+| **Audio** | `.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`, `.aac`, `.opus`, `.wma` | `name.dfpwm` | 48 kHz mono DFPWM with denoise &amp; limiter | `[AUDIO]` |
+
+### Quality Presets
+
+| Preset | Palette Mode | Quantization | Dithering | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **Best** | Per-frame 16-color | K-means | Bayer (sharp) | Maximum color accuracy &amp; sharp detail |
+| **Fast** | Per-frame 16-color | Octree | Subtle (dither) | Quick conversions of longer clips |
+| **Small file** | Global 16-color | MedianCut | Subtle (dither) | Minimal `.bin` file size |
+
+---
+
+## 🚀 Quick Start
+
+### 1. Install Dependencies
+
+Requires **Python 3.10+** (Windows is recommended for native `winmm` audio preview and dark titlebar).
+
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Launch the Converter
+
+```bash
+python cc_media_converter.py
+```
+
+- Pick a local file, paste a YouTube/media URL, or press **`Ctrl+V`** (or click **Clipboard**) to import an image, path, or link directly.
+- Set **Output folder** to your Minecraft world's CC:Tweaked computer folder (e.g., `.../saves/<World>/computercraft/computer/<id>`).
+- Click **In-Game Preview** to test a 5-second clip (with real DFPWM audio) or **Convert** to export.
+
+<details>
+<summary><strong>Optional Environment Variables</strong></summary>
+
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `CC_OUTPUT_DIR` | Default output directory shown in the converter | `./output` |
+| `CC_POCKET_DIR` | Optional Pocket Computer folder to auto-link/copy newly converted `.dfpwm` files | *(disabled)* |
+
+</details>
+
+---
+
+## 🖥️ CC:Tweaked Setup
+
+1. In Minecraft, place an **Advanced Computer** connected to a large **Advanced Monitor** (recommended `8×6` blocks or larger).
+2. Attach one or more **Speakers** (or a **Wireless Modem** for remote audio streaming).
+3. Copy `computercraft/startup.lua` into your computer's folder in your world save:
    ```text
    <minecraft-save>/computercraft/computer/<computer_id>/startup.lua
    ```
-3. Convert media using **CC Media Converter** into that same computer folder.
-4. Reboot the computer in Minecraft (or click **`[REFRESH]`** on the monitor) to see and play your files.
-5. To stop playback, click the main monitor or press `Enter`, `Space`, or `Q` in the computer terminal.
+4. Reboot the computer in Minecraft. Whenever you convert new files into that folder, tap **`REFRESH`** on the monitor to update the playlist.
 
-### Optional Ambilight Monitors
-If you attach three extra narrow monitors named `monitor_0` (left), `monitor_1` (right), and `monitor_2` (top) around the main screen, the player will automatically use them as Ambilight / Rainbow LED strips.
+<details>
+<summary><strong>Optional 3-Strip Ambilight / Rainbow LED Setup</strong></summary>
 
-## Building a Standalone Windows Executable
+Attach three extra narrow Advanced Monitors around your main screen with these peripheral names:
 
-To bundle the converter into a single `.exe` using PyInstaller:
+- `monitor_0` — Left strip
+- `monitor_1` — Right strip
+- `monitor_2` — Top strip
+
+The player automatically detects them and samples the edges of the main screen in real time (**Ambilight** mode), or cycles a smooth **Rainbow** gradient. Toggle between `AMBI`, `RAINBOW`, and `OFF` using the purple `[LED:...]` button on the monitor.
+
+</details>
+
+---
+
+## 🎮 Controls & Commands
+
+| Interface | Action | How To |
+| :--- | :--- | :--- |
+| **Monitor (Touch)** | Play item | Tap any media row |
+| **Monitor (Touch)** | Stop playback | Tap anywhere on the main monitor |
+| **Monitor (Touch)** | Volume / Refresh / LED | Tap `[-]`, `[+]`, `REFRESH`, or `[LED:...]` |
+| **Computer Terminal** | Browse &amp; Play | Mouse scroll / arrow keys / PageUp / PageDown, or click a row |
+| **Computer Terminal** | Stop playback | Press `Enter`, `Space`, or `Q` |
+| **Computer Terminal** | Commands | Type `<number>`, `<name>`, `vol 1.5`, `volume 2.0`, `+`, `-`, `led`, `led ambilight`, `led rainbow`, `led off`, `refresh` |
+
+---
+
+## 🏗️ Building a Standalone Windows `.exe`
+
+<details>
+<summary><strong>PyInstaller Build Instructions</strong></summary>
 
 ```bash
 pip install pyinstaller
 pyinstaller CCMediaConverter.spec
 ```
 
-The executable will be generated in `dist/CCMediaConverter.exe`. Note that if you redistribute a compiled binary bundling FFmpeg, review `THIRD_PARTY_NOTICES.md` for FFmpeg license obligations.
+The standalone executable is created at `dist/CCMediaConverter.exe`. If you redistribute a compiled binary that bundles FFmpeg, make sure to follow the FFmpeg license requirements noted in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## License & Legal
+</details>
 
-This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.  
-For third-party library licenses (FFmpeg, yt-dlp, Pillow, NumPy) and copyright notices, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+---
+
+## ⚖️ License & Legal
+
+- Licensed under the **MIT License** — see [`LICENSE`](LICENSE).
+- Third-party dependency licenses (**FFmpeg**, **yt-dlp**, **Pillow**, **NumPy**) and Minecraft / CC:Tweaked trademark disclaimers are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- Users are solely responsible for complying with copyright laws and platform Terms of Service when downloading or converting media.
