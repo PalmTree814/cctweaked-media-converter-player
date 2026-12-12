@@ -73,7 +73,7 @@
     <text x="64" y="182" fill="url(#accentGrad)" font-size="28" font-weight="700">&amp; In-Game Lua Player</text>
 
     <text x="64" y="222" fill="#94a3b8" font-size="16.5">
-      Convert videos, GIFs, images, audio &amp; URLs into 328×243 teletext graphics
+      Convert videos, GIFs, images, audio &amp; URLs into custom-size teletext graphics
     </text>
     <text x="64" y="246" fill="#94a3b8" font-size="16.5">
       and 48 kHz DFPWM audio — with live preview &amp; Ambilight LED strips.
