@@ -175,5 +175,5 @@ The standalone executable is created at `dist/CCMediaConverter.exe`. If you redi
 ## ⚖️ License & Legal
 
 - Licensed under the **MIT License** — see [`LICENSE`](LICENSE).
-- Third-party dependency licenses (**FFmpeg**, **yt-dlp**, **Pillow**, **NumPy**) and Minecraft / CC:Tweaked trademark disclaimers are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- Third-party dependency licenses (**FFmpeg**, **CustomTkinter**, **yt-dlp**, **Pillow**, **NumPy**) and Minecraft / CC:Tweaked trademark disclaimers are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 - Users are solely responsible for complying with copyright laws and platform Terms of Service when downloading or converting media.
