@@ -152,7 +152,7 @@ You can play audio either directly from the main computer or wirelessly across m
 | **Monitor (Touch)** | Volume / Refresh / LED | Tap `[-]`, `[+]`, `REFRESH`, or `[LED:...]` |
 | **Computer Terminal** | Browse &amp; Play | Mouse scroll / arrow keys / PageUp / PageDown, or click a row |
 | **Computer Terminal** | Stop playback | Press `Enter`, `Space`, or `Q` |
-| **Computer Terminal** | Commands | Type `<number>`, `<name>`, `vol 1.5`, `volume 2.0`, `+`, `-`, `led`, `led ambilight`, `led rainbow`, `led off`, `refresh` |
+| **Computer Terminal** | Commands | Type `<number>`, `<name>`, `vol 1.5`, `volume 2.0`, `+`, `-`, `led`, `led ambilight`, `led rainbow`, `led off`, `refresh`, `reboot` |
 
 ---
 
