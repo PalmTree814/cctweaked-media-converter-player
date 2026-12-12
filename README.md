@@ -32,7 +32,8 @@
   <img src="assets/gui-preview.svg" alt="Desktop Converter GUI and CC:Tweaked Monitor Player UI" width="100%" />
 </p>
 
-- **328×243 Teletext Video @ 20 FPS** with optional per-frame 16-color palettes (`K-means`, `MedianCut`, or `Octree`) and `Bayer` dithering.
+- **Custom Monitor Size (in Blocks)** — Set your exact Minecraft monitor dimensions (`1×1` up to `32×32` blocks, default `8×6` = `328×243` px) with automatic CC:Tweaked teletext scaling for videos, GIFs, and images.
+- **20 FPS Teletext Video** with optional per-frame 16-color palettes (`K-means`, `MedianCut`, or `Octree`) and `Bayer` dithering.
 - **48 kHz DFPWM Audio** with built-in denoising (`Strong`, `Medium`, `Off`) and dynamic volume normalization (`Auto`, `0 dB` to `+18 dB`).
 - **Live In-Game Preview** on desktop so you can inspect the exact 16-color teletext rendering, live palette strip, and DFPWM audio before launching Minecraft.
 - **Touchscreen + Terminal Lua Player** (`computercraft/startup.lua`) with pagination, volume buttons, wireless audio/control channels, and optional **3-strip Ambilight / Rainbow LEDs**.
@@ -51,9 +52,9 @@
 
 | Source Type | Input Formats | Output Files | Resolution / Audio Spec | In-Game Badge |
 | :--- | :--- | :--- | :--- | :--- |
-| **Video** | `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, URLs | `name.bin` + `name.dfpwm` | `328×243` px (`164×81` chars) @ 20 FPS + 48 kHz mono | `[VIDEO+AUDIO]` / `[VIDEO]` |
-| **Animated GIF** | `.gif`, direct GIF URLs | `name.dat` | `328×243` px (`164×81` chars), shared 16-color palette | `[GIF]` |
-| **Static Image** | `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, Clipboard | `name.dat` | `16×12` (`668×498` px) or `8×6` (`328×243` px) | `[IMAGE]` |
+| **Video** | `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, URLs | `name.bin` + `name.dfpwm` | Custom monitor size (default `8×6` = `328×243` px) @ 20 FPS + 48 kHz mono | `[VIDEO+AUDIO]` / `[VIDEO]` |
+| **Animated GIF** | `.gif`, direct GIF URLs | `name.dat` | Custom monitor size, shared 16-color palette | `[GIF]` |
+| **Static Image** | `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, Clipboard | `name.dat` | Custom monitor size (`1×1` to `32×32` blocks) | `[IMAGE]` |
 | **Audio** | `.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`, `.aac`, `.opus`, `.wma` | `name.dfpwm` | 48 kHz mono DFPWM with denoise &amp; limiter | `[AUDIO]` |
 
 ### Quality Presets
