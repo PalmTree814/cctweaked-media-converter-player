@@ -545,13 +545,34 @@ end
 local function playVideoItem(item)
     local f = fs.open(item.file, "rb")
     if not f then return end
-    local hdr = f.read(6)
-    if not hdr or #hdr < 6 then
+    local b0 = f.read(1)
+    if not b0 or #b0 < 1 then
         f.close()
         return
     end
+    local w, h, rawFps, n1, n2, n3, baseHeaderBytes
+    if b0:byte(1) == 0 then
+        local hdr = f.read(8)
+        if not hdr or #hdr < 8 then
+            f.close()
+            return
+        end
+        local wh, wl, hh, hl
+        wh, wl, hh, hl, rawFps, n1, n2, n3 = hdr:byte(1, 8)
+        w = wh * 256 + wl
+        h = hh * 256 + hl
+        baseHeaderBytes = 9
+    else
+        local hdr = f.read(5)
+        if not hdr or #hdr < 5 then
+            f.close()
+            return
+        end
+        w = b0:byte(1)
+        h, rawFps, n1, n2, n3 = hdr:byte(1, 5)
+        baseHeaderBytes = 6
+    end
 
-    local w, h, rawFps, n1, n2, n3 = hdr:byte(1, 6)
     local perFramePal = rawFps >= 128
     local fps = perFramePal and (rawFps - 128) or rawFps
     local numFrames = n1 * 65536 + n2 * 256 + n3
@@ -585,7 +606,7 @@ local function playVideoItem(item)
     local ox = math.max(1, math.floor((mw - w) / 2) + 1)
     local oy = math.max(1, math.floor((mh - h) / 2) + 1)
     local rowBytes = w * 3
-    local headerBytes = perFramePal and 6 or 54
+    local headerBytes = perFramePal and baseHeaderBytes or (baseHeaderBytes + 48)
     local palOffset = perFramePal and 48 or 0
     local frameBytes = palOffset + h * rowBytes
     local frameMs = 1000 / fps
