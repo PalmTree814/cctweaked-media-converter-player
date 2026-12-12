@@ -1,10 +1,9 @@
 local STRIP_NAMES = { left = "monitor_0", right = "monitor_1", top = "monitor_2" }
-local IS_STRIP = { monitor_0 = true, monitor_1 = true, monitor_2 = true }
 
 local mon, mainMonName = nil, nil
 local bestArea = -1
 for _, name in ipairs(peripheral.getNames()) do
-    if peripheral.getType(name) == "monitor" and not IS_STRIP[name] then
+    if peripheral.getType(name) == "monitor" then
         local m = peripheral.wrap(name)
         if m then
             m.setTextScale(1)
@@ -23,11 +22,77 @@ if not mon then
 end
 
 local strips = {}
-for side, pName in pairs(STRIP_NAMES) do
-    if peripheral.isPresent(pName) and peripheral.getType(pName) == "monitor" then
-        strips[side] = peripheral.wrap(pName)
+local stripNamesFound = {}
+
+local function detectStrips()
+    local nextStrips = {}
+    local nextNames = {}
+    local used = {}
+    if mainMonName then used[mainMonName] = true end
+
+    for side, pName in pairs(STRIP_NAMES) do
+        if pName ~= mainMonName and peripheral.isPresent(pName) and peripheral.getType(pName) == "monitor" then
+            local m = peripheral.wrap(pName)
+            if m then
+                nextStrips[side] = m
+                nextNames[side] = pName
+                used[pName] = true
+            end
+        end
     end
+
+    local extras = {}
+    for _, name in ipairs(peripheral.getNames()) do
+        if not used[name] and peripheral.getType(name) == "monitor" then
+            local m = peripheral.wrap(name)
+            if m then
+                m.setTextScale(0.5)
+                local sw, sh = m.getSize()
+                table.insert(extras, { name = name, mon = m, w = sw, h = sh })
+            end
+        end
+    end
+    table.sort(extras, function(a, b) return a.name < b.name end)
+
+    for _, ex in ipairs(extras) do
+        if not nextStrips.top and ex.w > ex.h then
+            nextStrips.top = ex.mon
+            nextNames.top = ex.name
+            used[ex.name] = true
+        end
+    end
+    for _, ex in ipairs(extras) do
+        if not used[ex.name] then
+            if not nextStrips.left then
+                nextStrips.left = ex.mon
+                nextNames.left = ex.name
+                used[ex.name] = true
+            elseif not nextStrips.right then
+                nextStrips.right = ex.mon
+                nextNames.right = ex.name
+                used[ex.name] = true
+            elseif not nextStrips.top then
+                nextStrips.top = ex.mon
+                nextNames.top = ex.name
+                used[ex.name] = true
+            end
+        end
+    end
+
+    strips = nextStrips
+    stripNamesFound = nextNames
 end
+
+local function formatStripStatus()
+    local parts = {}
+    if stripNamesFound.left then table.insert(parts, "L:" .. stripNamesFound.left) end
+    if stripNamesFound.top then table.insert(parts, "T:" .. stripNamesFound.top) end
+    if stripNamesFound.right then table.insert(parts, "R:" .. stripNamesFound.right) end
+    if #parts == 0 then return "no strips" end
+    return table.concat(parts, " ")
+end
+
+detectStrips()
 
 local LED_MODE = "AMBILIGHT"
 local AUDIO_VOLUME = 3.0
@@ -91,63 +156,58 @@ for i = 0, 15 do
 end
 
 local prevAmbi = { left = {}, top = {}, right = {} }
+local stripsReady = false
+local lastRainbowPhase = 0
 
-local function glowCell(t, dist, x, y)
-    local s0 = math.max(0, math.min(4, math.floor(t)))
-    local sFrac = t - s0
-    local s = (sFrac > (((x * 3 + y * 5) % 4) / 4)) and math.min(4, s0 + 1) or s0
+local BAYER4 = {
+    {  0,  8,  2, 10 },
+    { 12,  4, 14,  6 },
+    {  3, 11,  1,  9 },
+    { 15,  7, 13,  5 },
+}
 
-    local bPos = math.max(0, math.min(2, dist * 2.0))
-    local b0 = math.min(2, math.floor(bPos))
-    local b1 = math.min(2, b0 + 1)
-    local bf = bPos - b0
+local function stripCell(side, x, y, sw, sh)
+    local pw = sw * 2
+    local ph = sh * 3
+    local px0 = (x - 1) * 2
+    local py0 = (y - 1) * 3
 
-    local idx0 = s * 3 + b0
-    local idx1 = s * 3 + b1
+    local function sampleT(px, py)
+        if side == "left" then
+            return (ph - 1 - py) * 15 / math.max(1, ph - 1)
+        elseif side == "right" then
+            return py * 15 / math.max(1, ph - 1)
+        else
+            return px * 15 / math.max(1, pw - 1)
+        end
+    end
+
+    local tCenter = sampleT(px0 + 0.5, py0 + 1)
+    local idx0 = math.max(0, math.min(14, math.floor(tCenter)))
+    local idx1 = idx0 + 1
+
+    local p = {}
+    local k = 1
+    for dy = 0, 2 do
+        local py = py0 + dy
+        local brow = BAYER4[(py % 4) + 1]
+        for dx = 0, 1 do
+            local px = px0 + dx
+            local frac = math.max(0, math.min(1, sampleT(px, py) - idx0))
+            local thresh = (brow[(px % 4) + 1] + 0.5) / 16
+            p[k] = (frac > thresh) and 1 or 0
+            k = k + 1
+        end
+    end
+
     local c0 = HEX_CHARS:sub(idx0 + 1, idx0 + 1)
     local c1 = HEX_CHARS:sub(idx1 + 1, idx1 + 1)
-    local alt = ((x + y) % 2) == 0
-
-    if b0 == b1 or bf < 0.20 then
-        return " ", c0, c0
-    elseif bf < 0.45 then
-        return string.char(alt and 129 or 132), c1, c0
-    elseif bf < 0.70 then
-        return string.char(alt and 149 or 138), c1, c0
-    elseif bf < 0.90 then
-        return string.char(alt and 129 or 132), c0, c1
+    if p[6] == 0 then
+        local mask = p[1] + p[2] * 2 + p[3] * 4 + p[4] * 8 + p[5] * 16
+        return string.char(128 + mask), c1, c0
     else
-        return " ", c1, c1
-    end
-end
-
-local function initStrips()
-    for side, sm in pairs(strips) do
-        sm.setTextScale(0.5)
-        sm.setBackgroundColor(colors.black)
-        sm.clear()
-        sm.setPaletteColor(2 ^ 15, 0, 0, 0)
-        local sw, sh = sm.getSize()
-        for y = 1, sh do
-            local lineCh, lineFg, lineBg = {}, {}, {}
-            for x = 1, sw do
-                local t, dist
-                if side == "left" then
-                    t = (sh - y) * 4 / math.max(1, sh - 1)
-                    dist = (sw - x) / math.max(1, sw - 1)
-                elseif side == "right" then
-                    t = (y - 1) * 4 / math.max(1, sh - 1)
-                    dist = (x - 1) / math.max(1, sw - 1)
-                else
-                    t = (x - 1) * 4 / math.max(1, sw - 1)
-                    dist = (sh - y) / math.max(1, sh - 1)
-                end
-                local ch, fg, bg = glowCell(t, dist, x, y)
-                lineCh[x], lineFg[x], lineBg[x] = ch, fg, bg
-            end
-            sm.setCursorPos(1, y)
-            sm.blit(table.concat(lineCh), table.concat(lineFg), table.concat(lineBg))
-        end
+        local mask = (1 - p[1]) + (1 - p[2]) * 2 + (1 - p[3]) * 4 + (1 - p[4]) * 8 + (1 - p[5]) * 16
+        return string.char(128 + mask), c0, c1
     end
 end
 
@@ -165,30 +225,45 @@ local function hsvToRgb(h)
     else return 1, 0, q end
 end
 
-local function setZoneColor(sm, s, r, g, b, useGradient)
-    local base = s * 3
-    sm.setPaletteColor(2 ^ base, r, g, b)
-    if useGradient then
-        sm.setPaletteColor(2 ^ (base + 1), r * 0.55, g * 0.55, b * 0.55)
-        sm.setPaletteColor(2 ^ (base + 2), r * 0.18, g * 0.18, b * 0.18)
-    else
-        sm.setPaletteColor(2 ^ (base + 1), r, g, b)
-        sm.setPaletteColor(2 ^ (base + 2), r, g, b)
-    end
-end
-
-local function updateRainbow(phase)
-    local order = { left = 0, top = 5, right = 10 }
+local function applyRainbowPalette(phase)
+    lastRainbowPhase = phase
+    local order = { left = 0, top = 15, right = 30 }
     for side, offset in pairs(order) do
         local sm = strips[side]
         if sm then
-            for s = 0, 4 do
-                local r, g, b = hsvToRgb(phase + (offset + s) / 15)
-                setZoneColor(sm, s, r, g, b, false)
+            for s = 0, 15 do
+                local r, g, b = hsvToRgb(phase + (offset + s) / 45)
+                sm.setPaletteColor(2 ^ s, r, g, b)
             end
-            sm.setPaletteColor(2 ^ 15, 0, 0, 0)
         end
     end
+end
+
+local function initStrips()
+    if LED_MODE == "RAINBOW" then
+        applyRainbowPalette(lastRainbowPhase)
+    end
+    for side, sm in pairs(strips) do
+        sm.setTextScale(0.5)
+        local sw, sh = sm.getSize()
+        for y = 1, sh do
+            local lineCh, lineFg, lineBg = {}, {}, {}
+            for x = 1, sw do
+                local ch, fg, bg = stripCell(side, x, y, sw, sh)
+                lineCh[x], lineFg[x], lineBg[x] = ch, fg, bg
+            end
+            sm.setCursorPos(1, y)
+            sm.blit(table.concat(lineCh), table.concat(lineFg), table.concat(lineBg))
+        end
+    end
+    stripsReady = true
+end
+
+local function updateRainbow(phase)
+    if not stripsReady then
+        initStrips()
+    end
+    applyRainbowPalette(phase)
 end
 
 local function setStripsOff()
@@ -199,13 +274,41 @@ local function setStripsOff()
     end
 end
 
+local function enhanceAmbiColor(r, g, b)
+    local maxC = math.max(r, g, b)
+    if maxC <= 0.02 then
+        return 0, 0, 0
+    end
+    -- Gentle midtone lift while keeping blacks deep
+    r = r ^ 0.85
+    g = g ^ 0.85
+    b = b ^ 0.85
+    -- Mild saturation boost for vivid ambilight glow
+    local luma = 0.299 * r + 0.587 * g + 0.114 * b
+    local sat = 1.30
+    r = math.max(0, math.min(1, luma + (r - luma) * sat))
+    g = math.max(0, math.min(1, luma + (g - luma) * sat))
+    b = math.max(0, math.min(1, luma + (b - luma) * sat))
+    return r, g, b
+end
+
 local function applyAmbilight(palRgb, getBgIdx, w, h, smooth)
-    local function sample3x3(cx, cy)
+    if not stripsReady then
+        initStrips()
+    end
+
+    local function sampleRect(x1, y1, x2, y2)
+        x1 = math.max(1, math.min(w, math.floor(x1)))
+        x2 = math.max(1, math.min(w, math.floor(x2)))
+        y1 = math.max(1, math.min(h, math.floor(y1)))
+        y2 = math.max(1, math.min(h, math.floor(y2)))
+        if x2 < x1 then x1, x2 = x2, x1 end
+        if y2 < y1 then y1, y2 = y2, y1 end
+        local stepX = ((x2 - x1) > 10) and 2 or 1
+        local stepY = ((y2 - y1) > 10) and 2 or 1
         local sr, sg, sb, cnt = 0, 0, 0, 0
-        for dy = -1, 1 do
-            local y = math.max(1, math.min(h, cy + dy))
-            for dx = -1, 1 do
-                local x = math.max(1, math.min(w, cx + dx))
+        for y = y1, y2, stepY do
+            for x = x1, x2, stepX do
                 local rgb = palRgb[getBgIdx(x, y)]
                 if rgb then
                     sr = sr + rgb[1]
@@ -219,64 +322,135 @@ local function applyAmbilight(palRgb, getBgIdx, w, h, smooth)
         return sr / cnt, sg / cnt, sb / cnt
     end
 
-    local function setStrip(side, getXY)
-        local sm = strips[side]
-        if not sm then return end
-        local raw = {}
-        for s = 0, 4 do
-            local x, y = getXY(s)
-            local r, g, b = sample3x3(x, y)
-            raw[s] = { r, g, b }
-        end
+    local edgeW = math.max(4, math.min(10, math.floor(w * 0.08)))
+    local edgeH = math.max(3, math.min(8, math.floor(h * 0.10)))
+    local raw = {}
 
-        local prev = prevAmbi[side]
-        for s = 0, 4 do
-            local leftC = raw[math.max(0, s - 1)]
-            local midC = raw[s]
-            local rightC = raw[math.min(4, s + 1)]
-            local tr = leftC[1] * 0.25 + midC[1] * 0.50 + rightC[1] * 0.25
-            local tg = leftC[2] * 0.25 + midC[2] * 0.50 + rightC[2] * 0.25
-            local tb = leftC[3] * 0.25 + midC[3] * 0.50 + rightC[3] * 0.25
-            if smooth and prev[s] then
-                tr = prev[s][1] * 0.75 + tr * 0.25
-                tg = prev[s][2] * 0.75 + tg * 0.25
-                tb = prev[s][3] * 0.75 + tb * 0.25
-            end
-            prev[s] = { tr, tg, tb }
-            setZoneColor(sm, s, tr, tg, tb, true)
+    if strips.left then
+        raw.left = {}
+        local segH = h / 16
+        for s = 0, 15 do
+            local y2 = h - s * segH
+            local y1 = y2 - segH
+            local r, g, b = sampleRect(1, y1 - 1, edgeW, y2 + 1)
+            raw.left[s] = { r, g, b }
         end
-        sm.setPaletteColor(2 ^ 15, 0, 0, 0)
     end
 
-    setStrip("left", function(s)
-        return 3, math.floor(h - s * (h - 1) / 4 + 0.5)
-    end)
-    setStrip("top", function(s)
-        return math.floor(1 + s * (w - 1) / 4 + 0.5), 3
-    end)
-    setStrip("right", function(s)
-        return w - 2, math.floor(1 + s * (h - 1) / 4 + 0.5)
-    end)
+    if strips.top then
+        raw.top = {}
+        local segW = w / 16
+        for s = 0, 15 do
+            local x1 = 1 + s * segW
+            local x2 = x1 + segW
+            local r, g, b = sampleRect(x1 - 1, 1, x2 + 1, edgeH)
+            raw.top[s] = { r, g, b }
+        end
+    end
+
+    if strips.right then
+        raw.right = {}
+        local segH = h / 16
+        for s = 0, 15 do
+            local y1 = 1 + s * segH
+            local y2 = y1 + segH
+            local r, g, b = sampleRect(w - edgeW + 1, y1 - 1, w, y2 + 1)
+            raw.right[s] = { r, g, b }
+        end
+    end
+
+    -- Seamless corner blending between adjacent strips
+    if raw.left and raw.top then
+        local c = {
+            (raw.left[15][1] + raw.top[0][1]) * 0.5,
+            (raw.left[15][2] + raw.top[0][2]) * 0.5,
+            (raw.left[15][3] + raw.top[0][3]) * 0.5,
+        }
+        raw.left[15], raw.top[0] = c, { c[1], c[2], c[3] }
+    end
+    if raw.top and raw.right then
+        local c = {
+            (raw.top[15][1] + raw.right[0][1]) * 0.5,
+            (raw.top[15][2] + raw.right[0][2]) * 0.5,
+            (raw.top[15][3] + raw.right[0][3]) * 0.5,
+        }
+        raw.top[15], raw.right[0] = c, { c[1], c[2], c[3] }
+    end
+
+    for _, side in ipairs({ "left", "top", "right" }) do
+        local sm = strips[side]
+        local arr = raw[side]
+        if sm and arr then
+            -- 2-pass spatial blur for buttery-smooth gradient along the strip
+            for _ = 1, 2 do
+                local blurred = {}
+                for s = 0, 15 do
+                    local a = arr[math.max(0, s - 1)]
+                    local m = arr[s]
+                    local b = arr[math.min(15, s + 1)]
+                    blurred[s] = {
+                        a[1] * 0.25 + m[1] * 0.50 + b[1] * 0.25,
+                        a[2] * 0.25 + m[2] * 0.50 + b[2] * 0.25,
+                        a[3] * 0.25 + m[3] * 0.50 + b[3] * 0.25,
+                    }
+                end
+                arr = blurred
+            end
+
+            local prev = prevAmbi[side]
+            for s = 0, 15 do
+                local tr, tg, tb = enhanceAmbiColor(arr[s][1], arr[s][2], arr[s][3])
+                if smooth and prev[s] then
+                    tr = prev[s][1] * 0.68 + tr * 0.32
+                    tg = prev[s][2] * 0.68 + tg * 0.32
+                    tb = prev[s][3] * 0.68 + tb * 0.32
+                end
+                prev[s] = { tr, tg, tb }
+                sm.setPaletteColor(2 ^ s, tr, tg, tb)
+            end
+        end
+    end
+end
+
+local function refreshStrips()
+    detectStrips()
+    stripsReady = false
+    initStrips()
 end
 
 local function ledBackgroundLoop(hasAmbilight, onEnterAmbilight)
-    local phase = 0
+    local phase = lastRainbowPhase
     local lastMode = nil
+    local rescanTicks = 0
     while true do
+        if next(strips) == nil then
+            rescanTicks = rescanTicks + 1
+            if rescanTicks >= 20 then
+                rescanTicks = 0
+                refreshStrips()
+            end
+        end
         if LED_MODE == "OFF" then
             if lastMode ~= "OFF" then
-                setStripsOff()
+                pcall(setStripsOff)
                 lastMode = "OFF"
             end
             sleep(0.1)
         elseif LED_MODE == "RAINBOW" or not hasAmbilight then
+            if not stripsReady then
+                pcall(initStrips)
+            end
             lastMode = LED_MODE
-            updateRainbow(phase)
+            local ok = pcall(updateRainbow, phase)
+            if not ok then pcall(refreshStrips) end
             phase = (phase + 0.008) % 1
             sleep(0.05)
         else
+            if not stripsReady then
+                pcall(initStrips)
+            end
             if lastMode ~= "AMBILIGHT" and onEnterAmbilight then
-                onEnterAmbilight()
+                pcall(onEnterAmbilight)
             end
             lastMode = "AMBILIGHT"
             sleep(0.1)
@@ -1008,7 +1182,7 @@ local function printTerminalMenu(items, scrollPos, inputBuf)
     term.setCursorPos(1, th - 2)
     term.clearLine()
     term.setTextColor(colors.yellow)
-    term.write(truncTerm(string.format("Volume: %.1f / 3.0 | LED: %s", AUDIO_VOLUME, LED_MODE), tw))
+    term.write(truncTerm(string.format("Vol: %.1f/3.0 | LED: %s (%s)", AUDIO_VOLUME, LED_MODE, formatStripStatus()), tw))
 
     term.setCursorPos(1, th - 1)
     term.clearLine()
@@ -1154,6 +1328,9 @@ while true do
                     termScroll = termScroll + p1
                     termScroll, listH = printTerminalMenu(items, termScroll, inputBuf)
                 elseif ev == "term_resize" then
+                    termScroll, listH = printTerminalMenu(items, termScroll, inputBuf)
+                elseif ev == "peripheral" or ev == "peripheral_detach" or ev == "monitor_resize" then
+                    pcall(refreshStrips)
                     termScroll, listH = printTerminalMenu(items, termScroll, inputBuf)
                 elseif ev == "mouse_click" then
                     local _, th = term.getSize()
