@@ -43,9 +43,11 @@ jobs:
         run: |
           $exeHash = (Get-FileHash dist/CCMediaConverter.exe -Algorithm SHA256).Hash.ToLower()
           $luaHash = (Get-FileHash computercraft/startup.lua -Algorithm SHA256).Hash.ToLower()
+          $spkHash = (Get-FileHash computercraft/speaker_startup.lua -Algorithm SHA256).Hash.ToLower()
           @(
             "$exeHash  CCMediaConverter.exe"
             "$luaHash  startup.lua"
+            "$spkHash  speaker_startup.lua"
           ) | Set-Content -Encoding ascii SHA256SUMS.txt
           Get-Content SHA256SUMS.txt
 
@@ -64,19 +66,22 @@ jobs:
           ### Included Downloads
           - **``CCMediaConverter.exe``** — Standalone Windows desktop converter (includes bundled FFmpeg, Pillow, NumPy, and yt-dlp).
           - **``startup.lua``** — In-game Lua media player for CC:Tweaked Advanced Computers (touchscreen UI, terminal commands, optional 3-strip Ambilight / Rainbow LEDs).
+          - **``speaker_startup.lua``** — Optional wireless audio receiver script for remote CC:Tweaked Speaker Computers (channel 4242).
           - **``THIRD_PARTY_NOTICES.md``** — License & legal notices for bundled third-party components.
           - **``SHA256SUMS.txt``** — SHA-256 checksums for verifying downloads.
 
           ### Quick Setup
           1. Download **``CCMediaConverter.exe``** and run it (no Python required).
           2. Copy **``startup.lua``** into ``<minecraft-save>/computercraft/computer/<id>/startup.lua``.
-          3. Point **Output folder** to that same computer folder, convert your media, and tap **``REFRESH``** on your CC:Tweaked monitor.
+          3. *(Optional)* Copy **``speaker_startup.lua``** as ``startup.lua`` onto any Wireless/Ender Modem speaker computer.
+          4. Point **Output folder** to your player computer folder, convert your media, and tap **``REFRESH``** on your CC:Tweaked monitor.
           "@
 
           gh release delete $tag --yes 2>$null
           gh release create $tag `
             dist/CCMediaConverter.exe `
             computercraft/startup.lua `
+            computercraft/speaker_startup.lua `
             THIRD_PARTY_NOTICES.md `
             SHA256SUMS.txt `
             --target $env:GITHUB_SHA `
