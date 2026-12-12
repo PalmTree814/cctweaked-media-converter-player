@@ -151,13 +151,26 @@ local dfpwm = require("cc.audio.dfpwm")
 
 local HEX_CHARS = "0123456789abcdef"
 local HEX_TO_IDX = {}
+local BYTE_TO_IDX = {}
+local POW2 = {}
 for i = 0, 15 do
-    HEX_TO_IDX[HEX_CHARS:sub(i + 1, i + 1)] = i
+    local b = HEX_CHARS:byte(i + 1)
+    POW2[i] = 2 ^ i
+    BYTE_TO_IDX[b] = i
+    HEX_TO_IDX[string.char(b)] = i
 end
 
 local prevAmbi = { left = {}, top = {}, right = {} }
+local sentAmbi = { left = {}, top = {}, right = {} }
+local ambiZoneCache = {}
 local stripsReady = false
 local lastRainbowPhase = 0
+
+local function resetSentAmbi()
+    sentAmbi.left = {}
+    sentAmbi.top = {}
+    sentAmbi.right = {}
+end
 
 local BAYER4 = {
     {  0,  8,  2, 10 },
@@ -227,19 +240,21 @@ end
 
 local function applyRainbowPalette(phase)
     lastRainbowPhase = phase
+    resetSentAmbi()
     local order = { left = 0, top = 15, right = 30 }
     for side, offset in pairs(order) do
         local sm = strips[side]
         if sm then
             for s = 0, 15 do
                 local r, g, b = hsvToRgb(phase + (offset + s) / 45)
-                sm.setPaletteColor(2 ^ s, r, g, b)
+                sm.setPaletteColor(POW2[s], r, g, b)
             end
         end
     end
 end
 
 local function initStrips()
+    resetSentAmbi()
     if LED_MODE == "RAINBOW" then
         applyRainbowPalette(lastRainbowPhase)
     end
@@ -267,9 +282,10 @@ local function updateRainbow(phase)
 end
 
 local function setStripsOff()
+    resetSentAmbi()
     for _, sm in pairs(strips) do
         for i = 0, 15 do
-            sm.setPaletteColor(2 ^ i, 0, 0, 0)
+            sm.setPaletteColor(POW2[i], 0, 0, 0)
         end
     end
 end
@@ -292,70 +308,115 @@ local function enhanceAmbiColor(r, g, b)
     return r, g, b
 end
 
-local function applyAmbilight(palRgb, getBgIdx, w, h, smooth)
-    if not stripsReady then
-        initStrips()
-    end
+local function getAmbiZones(w, h)
+    local key = w .. "x" .. h
+    local cached = ambiZoneCache[key]
+    if cached then return cached end
 
-    local function sampleRect(x1, y1, x2, y2)
+    local function makeRect(x1, y1, x2, y2)
         x1 = math.max(1, math.min(w, math.floor(x1)))
         x2 = math.max(1, math.min(w, math.floor(x2)))
         y1 = math.max(1, math.min(h, math.floor(y1)))
         y2 = math.max(1, math.min(h, math.floor(y2)))
         if x2 < x1 then x1, x2 = x2, x1 end
         if y2 < y1 then y1, y2 = y2, y1 end
-        local stepX = ((x2 - x1) > 10) and 2 or 1
-        local stepY = ((y2 - y1) > 10) and 2 or 1
-        local sr, sg, sb, cnt = 0, 0, 0, 0
-        for y = y1, y2, stepY do
-            for x = x1, x2, stepX do
-                local rgb = palRgb[getBgIdx(x, y)]
-                if rgb then
-                    sr = sr + rgb[1]
-                    sg = sg + rgb[2]
-                    sb = sb + rgb[3]
-                    cnt = cnt + 1
-                end
-            end
-        end
-        if cnt == 0 then return 0, 0, 0 end
-        return sr / cnt, sg / cnt, sb / cnt
+        return {
+            x1 = x1,
+            y1 = y1,
+            x2 = x2,
+            y2 = y2,
+            stepX = ((x2 - x1) > 10) and 2 or 1,
+            stepY = ((y2 - y1) > 10) and 2 or 1,
+        }
     end
 
     local edgeW = math.max(4, math.min(10, math.floor(w * 0.08)))
     local edgeH = math.max(3, math.min(8, math.floor(h * 0.10)))
+    local segH = h / 16
+    local segW = w / 16
+    local zones = { left = {}, top = {}, right = {} }
+    for s = 0, 15 do
+        local ly2 = h - s * segH
+        zones.left[s] = makeRect(1, ly2 - segH - 1, edgeW, ly2 + 1)
+        local tx1 = 1 + s * segW
+        zones.top[s] = makeRect(tx1 - 1, 1, tx1 + segW + 1, edgeH)
+        local ry1 = 1 + s * segH
+        zones.right[s] = makeRect(w - edgeW + 1, ry1 - 1, w, ry1 + segH + 1)
+    end
+    ambiZoneCache[key] = zones
+    return zones
+end
+
+local AMBI_SIDES = { "left", "top", "right" }
+
+local function applyAmbilight(palRgb, getBgIdx, w, h, smooth, body, bgBase, rowBytes)
+    if not stripsReady then
+        initStrips()
+    end
+
+    local zones = getAmbiZones(w, h)
     local raw = {}
 
-    if strips.left then
-        raw.left = {}
-        local segH = h / 16
-        for s = 0, 15 do
-            local y2 = h - s * segH
-            local y1 = y2 - segH
-            local r, g, b = sampleRect(1, y1 - 1, edgeW, y2 + 1)
-            raw.left[s] = { r, g, b }
+    if body then
+        for si = 1, 3 do
+            local side = AMBI_SIDES[si]
+            if strips[side] then
+                local sideRaw = {}
+                local sideZones = zones[side]
+                for s = 0, 15 do
+                    local z = sideZones[s]
+                    local sr, sg, sb, cnt = 0, 0, 0, 0
+                    for y = z.y1, z.y2, z.stepY do
+                        local rowOff = bgBase + (y - 1) * rowBytes
+                        for x = z.x1, z.x2, z.stepX do
+                            local rgb = palRgb[BYTE_TO_IDX[body:byte(rowOff + x)] or 0]
+                            if rgb then
+                                sr = sr + rgb[1]
+                                sg = sg + rgb[2]
+                                sb = sb + rgb[3]
+                                cnt = cnt + 1
+                            end
+                        end
+                    end
+                    if cnt == 0 then
+                        sideRaw[s] = { 0, 0, 0 }
+                    else
+                        local inv = 1 / cnt
+                        sideRaw[s] = { sr * inv, sg * inv, sb * inv }
+                    end
+                end
+                raw[side] = sideRaw
+            end
         end
-    end
-
-    if strips.top then
-        raw.top = {}
-        local segW = w / 16
-        for s = 0, 15 do
-            local x1 = 1 + s * segW
-            local x2 = x1 + segW
-            local r, g, b = sampleRect(x1 - 1, 1, x2 + 1, edgeH)
-            raw.top[s] = { r, g, b }
-        end
-    end
-
-    if strips.right then
-        raw.right = {}
-        local segH = h / 16
-        for s = 0, 15 do
-            local y1 = 1 + s * segH
-            local y2 = y1 + segH
-            local r, g, b = sampleRect(w - edgeW + 1, y1 - 1, w, y2 + 1)
-            raw.right[s] = { r, g, b }
+    else
+        for si = 1, 3 do
+            local side = AMBI_SIDES[si]
+            if strips[side] then
+                local sideRaw = {}
+                local sideZones = zones[side]
+                for s = 0, 15 do
+                    local z = sideZones[s]
+                    local sr, sg, sb, cnt = 0, 0, 0, 0
+                    for y = z.y1, z.y2, z.stepY do
+                        for x = z.x1, z.x2, z.stepX do
+                            local rgb = palRgb[getBgIdx(x, y)]
+                            if rgb then
+                                sr = sr + rgb[1]
+                                sg = sg + rgb[2]
+                                sb = sb + rgb[3]
+                                cnt = cnt + 1
+                            end
+                        end
+                    end
+                    if cnt == 0 then
+                        sideRaw[s] = { 0, 0, 0 }
+                    else
+                        local inv = 1 / cnt
+                        sideRaw[s] = { sr * inv, sg * inv, sb * inv }
+                    end
+                end
+                raw[side] = sideRaw
+            end
         end
     end
 
@@ -377,7 +438,8 @@ local function applyAmbilight(palRgb, getBgIdx, w, h, smooth)
         raw.top[15], raw.right[0] = c, { c[1], c[2], c[3] }
     end
 
-    for _, side in ipairs({ "left", "top", "right" }) do
+    for si = 1, 3 do
+        local side = AMBI_SIDES[si]
         local sm = strips[side]
         local arr = raw[side]
         if sm and arr then
@@ -385,9 +447,9 @@ local function applyAmbilight(palRgb, getBgIdx, w, h, smooth)
             for _ = 1, 2 do
                 local blurred = {}
                 for s = 0, 15 do
-                    local a = arr[math.max(0, s - 1)]
+                    local a = arr[(s > 0) and (s - 1) or 0]
                     local m = arr[s]
-                    local b = arr[math.min(15, s + 1)]
+                    local b = arr[(s < 15) and (s + 1) or 15]
                     blurred[s] = {
                         a[1] * 0.25 + m[1] * 0.50 + b[1] * 0.25,
                         a[2] * 0.25 + m[2] * 0.50 + b[2] * 0.25,
@@ -398,15 +460,32 @@ local function applyAmbilight(palRgb, getBgIdx, w, h, smooth)
             end
 
             local prev = prevAmbi[side]
+            local sent = sentAmbi[side]
             for s = 0, 15 do
                 local tr, tg, tb = enhanceAmbiColor(arr[s][1], arr[s][2], arr[s][3])
-                if smooth and prev[s] then
-                    tr = prev[s][1] * 0.68 + tr * 0.32
-                    tg = prev[s][2] * 0.68 + tg * 0.32
-                    tb = prev[s][3] * 0.68 + tb * 0.32
+                local ps = prev[s]
+                if smooth and ps then
+                    tr = ps[1] * 0.68 + tr * 0.32
+                    tg = ps[2] * 0.68 + tg * 0.32
+                    tb = ps[3] * 0.68 + tb * 0.32
                 end
-                prev[s] = { tr, tg, tb }
-                sm.setPaletteColor(2 ^ s, tr, tg, tb)
+                if ps then
+                    ps[1], ps[2], ps[3] = tr, tg, tb
+                else
+                    prev[s] = { tr, tg, tb }
+                end
+                local ls = sent[s]
+                if not ls
+                    or math.abs(tr - ls[1]) > 0.015
+                    or math.abs(tg - ls[2]) > 0.015
+                    or math.abs(tb - ls[3]) > 0.015 then
+                    if ls then
+                        ls[1], ls[2], ls[3] = tr, tg, tb
+                    else
+                        sent[s] = { tr, tg, tb }
+                    end
+                    sm.setPaletteColor(POW2[s], tr, tg, tb)
+                end
             end
         end
     end
@@ -662,7 +741,7 @@ local function playAudioFile(audioFile, onStart)
         local chunkIdx = 0
         local audioT0 = 0
         local sentBytes = 0
-        for chunk in io.lines(audioFile, 4 * 1024) do
+        for chunk in io.lines(audioFile, 8 * 1024) do
             chunkIdx = chunkIdx + 1
             if chunkIdx == 1 then
                 wirelessModem.transmit(AUDIO_CH, AUDIO_CH, { cmd = "prep", data = chunk, vol = AUDIO_VOLUME })
@@ -799,13 +878,21 @@ local function playVideoItem(item)
         end
         local startMs = audioStartMs or os.epoch("utc")
         local skipped = 0
+        local prevRows = {}
+        local lastPalR, lastPalG, lastPalB = {}, {}, {}
+        local bgBase = palOffset + w * 2
+        local canSeek = type(vf.seek) == "function"
 
         for idx = 0, numFrames - 1 do
             local target = startMs + idx * frameMs
             local now = os.epoch("utc")
 
             if (now - target) > 80 and skipped < 5 then
-                vf.read(frameBytes)
+                if canSeek then
+                    vf.seek("cur", frameBytes)
+                else
+                    vf.read(frameBytes)
+                end
                 skipped = skipped + 1
                 yieldNow()
             else
@@ -821,25 +908,29 @@ local function playVideoItem(item)
                 if perFramePal then
                     for i = 0, 15 do
                         local r, g, b = body:byte(i * 3 + 1, i * 3 + 3)
-                        local pr, pg, pb = r / 255, g / 255, b / 255
-                        palRgb[i][1], palRgb[i][2], palRgb[i][3] = pr, pg, pb
-                        mon.setPaletteColor(2 ^ i, pr, pg, pb)
+                        if r ~= lastPalR[i] or g ~= lastPalG[i] or b ~= lastPalB[i] then
+                            lastPalR[i], lastPalG[i], lastPalB[i] = r, g, b
+                            local pr, pg, pb = r / 255, g / 255, b / 255
+                            palRgb[i][1], palRgb[i][2], palRgb[i][3] = pr, pg, pb
+                            mon.setPaletteColor(POW2[i], pr, pg, pb)
+                        end
                     end
                 end
                 for y = 0, h - 1 do
                     local p = palOffset + y * rowBytes + 1
-                    mon.setCursorPos(ox, oy + y)
-                    mon.blit(
-                        body:sub(p, p + w - 1),
-                        body:sub(p + w, p + w * 2 - 1),
-                        body:sub(p + w * 2, p + rowBytes - 1)
-                    )
+                    local rowSlice = body:sub(p, p + rowBytes - 1)
+                    if rowSlice ~= prevRows[y] then
+                        prevRows[y] = rowSlice
+                        mon.setCursorPos(ox, oy + y)
+                        mon.blit(
+                            rowSlice:sub(1, w),
+                            rowSlice:sub(w + 1, w * 2),
+                            rowSlice:sub(w * 2 + 1, rowBytes)
+                        )
+                    end
                 end
                 if LED_MODE == "AMBILIGHT" and (idx % 2 == 0) then
-                    applyAmbilight(palRgb, function(x, y)
-                        local pos = palOffset + (y - 1) * rowBytes + w * 2 + x
-                        return HEX_TO_IDX[body:sub(pos, pos)] or 0
-                    end, w, h, true)
+                    applyAmbilight(palRgb, nil, w, h, true, body, bgBase, rowBytes)
                 end
             end
         end
@@ -944,7 +1035,7 @@ local function playGifItem(item)
                 if LED_MODE == "AMBILIGHT" then
                     applyAmbilight(palRgb, function(x, y)
                         local row = rows[y]
-                        return (row and HEX_TO_IDX[row[3]:sub(x, x)]) or 0
+                        return (row and BYTE_TO_IDX[row[3]:byte(x)]) or 0
                     end, w, h, true)
                 end
                 sleep(delay)
@@ -991,7 +1082,7 @@ local function playImageItem(item)
     local function applyImgAmbilight()
         applyAmbilight(palRgb, function(x, y)
             local row = imgBg[y]
-            return (row and HEX_TO_IDX[row:sub(x, x)]) or 0
+            return (row and BYTE_TO_IDX[row:byte(x)]) or 0
         end, w, h, false)
     end
     parallel.waitForAny(function() ledBackgroundLoop(true, applyImgAmbilight) end, waitForStop)
@@ -1389,6 +1480,13 @@ while true do
                             return
                         elseif cmd == "-" then
                             chosenAction = { action = "vol_down" }
+                            return
+                        elseif cmd == "reboot" or cmd == "restart" then
+                            stopAllAudio()
+                            if wirelessModem then
+                                wirelessModem.transmit(AUDIO_CH, AUDIO_CH, { cmd = "reboot" })
+                            end
+                            os.reboot()
                             return
                         end
                         local volNum = cmd:match("^vol%s+([%d%.]+)$") or cmd:match("^volume%s+([%d%.]+)$")
