@@ -1,0 +1,2445 @@
+import ctypes
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import atexit
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import unicodedata
+import urllib.parse
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import imageio_ffmpeg
+import numpy as np
+from PIL import Image, ImageEnhance, ImageGrab, ImageTk
+
+
+class ConversionCancelled(Exception):
+    pass
+
+DEFAULT_OUT_DIR = os.environ.get("CC_OUTPUT_DIR", str(Path.cwd() / "output"))
+POCKET_OUT_DIR = os.environ.get("CC_POCKET_DIR", "")
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".wma"}
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+HEX_LUT = np.frombuffer(b"0123456789abcdef", dtype=np.uint8)
+HEX_INV_LUT = np.zeros(256, dtype=np.uint8)
+for _i, _ch in enumerate(b"0123456789abcdef"):
+    HEX_INV_LUT[_ch] = _i
+PAL_RANGE = np.arange(16, dtype=np.uint8)
+BIT_WEIGHTS = np.array([1, 2, 4, 8, 16, 32], dtype=np.uint8)
+
+
+def sanitize_name(stem: str) -> str:
+    norm = unicodedata.normalize("NFKD", stem).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9_-]+", "_", norm.lower()).strip("_")
+    return cleaned or "media"
+
+
+_URL_CACHE_DIR: Path | None = None
+_URL_CACHE: dict[str, tuple[Path, str]] = {}
+
+
+def is_url(value: str) -> bool:
+    low = value.strip().lower()
+    return low.startswith("http://") or low.startswith("https://")
+
+
+def _get_url_cache_dir() -> Path:
+    global _URL_CACHE_DIR
+    if _URL_CACHE_DIR is None:
+        _URL_CACHE_DIR = Path(tempfile.mkdtemp(prefix="cc_yt_"))
+        atexit.register(shutil.rmtree, _URL_CACHE_DIR, True)
+    return _URL_CACHE_DIR
+
+
+def download_url_media(url: str, progress_cb=None, cancel_event: threading.Event | None = None) -> tuple[Path, str]:
+    url = url.strip()
+    cached = _URL_CACHE.get(url)
+    if cached and cached[0].is_file():
+        return cached
+
+    sub_dir = _get_url_cache_dir() / hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+    sub_dir.mkdir(parents=True, exist_ok=True)
+
+    parsed_path = urllib.parse.urlparse(url).path
+    url_ext = Path(parsed_path).suffix.lower()
+    if url_ext in IMAGE_EXTS or url_ext == ".gif":
+        if progress_cb is not None:
+            progress_cb(20, 100, "Downloading image / GIF...")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        out_path = sub_dir / f"media{url_ext}"
+        with urllib.request.urlopen(req, timeout=20) as resp, out_path.open("wb") as f:
+            shutil.copyfileobj(resp, f)
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            raise RuntimeError("Downloaded file is empty.")
+        title = Path(urllib.parse.unquote(parsed_path)).stem or "media"
+        if progress_cb is not None:
+            progress_cb(100, 100, "Downloaded.")
+        _URL_CACHE[url] = (out_path, title)
+        return out_path, title
+
+    import yt_dlp
+
+    def _hook(d: dict):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ConversionCancelled("Download cancelled.")
+        if progress_cb is None:
+            return
+        st = d.get("status")
+        if st == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            done = d.get("downloaded_bytes") or 0
+            pct = min(98.0, (done / total) * 100.0) if total > 0 else 0.0
+            progress_cb(pct, 100, f"Downloading video: {pct:.0f}%")
+        elif st == "finished":
+            progress_cb(99, 100, "Processing downloaded video...")
+
+    js_runtimes: dict[str, dict[str, str]] = {}
+    deno_path = shutil.which("deno")
+    if deno_path:
+        js_runtimes["deno"] = {"path": deno_path}
+    node_path = shutil.which("node")
+    if not node_path:
+        for cand in (r"C:\Program Files\nodejs\node.exe", r"C:\Program Files (x86)\nodejs\node.exe"):
+            if Path(cand).is_file():
+                node_path = cand
+                break
+    if node_path:
+        js_runtimes["node"] = {"path": node_path}
+
+    ydl_opts = {
+        "format": (
+            "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[width<=480][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=480]+bestaudio/"
+            "bestvideo[width<=480]+bestaudio/"
+            "best[height<=480]/best[width<=480]/best"
+        ),
+        "merge_output_format": "mp4",
+        "outtmpl": str(sub_dir / "video.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
+        "progress_hooks": [_hook],
+    }
+    if js_runtimes:
+        ydl_opts["js_runtimes"] = js_runtimes
+        ydl_opts["remote_components"] = ["ejs:github"]
+
+    if progress_cb is not None:
+        progress_cb(0, 100, "Fetching video info...")
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        file_path: Path | None = None
+        req = info.get("requested_downloads") if isinstance(info, dict) else None
+        if req and isinstance(req, list) and req[0].get("filepath"):
+            cand = Path(req[0]["filepath"])
+            if cand.is_file():
+                file_path = cand
+        if file_path is None and isinstance(info, dict):
+            prep = Path(ydl.prepare_filename(info))
+            for cand in (prep.with_suffix(".mp4"), prep):
+                if cand.is_file():
+                    file_path = cand
+                    break
+        if file_path is None:
+            for cand in sub_dir.iterdir():
+                if cand.is_file() and cand.suffix.lower() != ".part":
+                    file_path = cand
+                    break
+        if file_path is None:
+            raise RuntimeError("Could not find downloaded file.")
+        title = str((info.get("title") if isinstance(info, dict) else None) or "youtube_video")
+
+    _URL_CACHE[url] = (file_path, title)
+    return file_path, title
+
+
+def load_clipboard_source(root: tk.Tk) -> tuple[str, str] | None:
+    try:
+        clip = ImageGrab.grabclipboard()
+    except Exception:
+        clip = None
+
+    if isinstance(clip, Image.Image):
+        rgb = clip.convert("RGBA") if clip.mode in ("RGBA", "LA", "P") else clip.convert("RGB")
+        digest = hashlib.sha1(rgb.tobytes()[:65536] + str(rgb.size).encode("ascii")).hexdigest()[:10]
+        out_png = _get_url_cache_dir() / f"clip_{digest}.png"
+        if not out_png.is_file():
+            rgb.save(out_png, format="PNG")
+        return str(out_png), f"clipboard_{digest}"
+
+    if isinstance(clip, list):
+        for item in clip:
+            p = Path(item)
+            if p.is_file():
+                return str(p), sanitize_name(p.stem)
+
+    try:
+        txt = root.clipboard_get().strip()
+    except tk.TclError:
+        return None
+    if len(txt) >= 2 and ((txt[0] == '"' and txt[-1] == '"') or (txt[0] == "'" and txt[-1] == "'")):
+        txt = txt[1:-1].strip()
+    if not txt:
+        return None
+    if is_url(txt):
+        return txt, ""
+    p = Path(txt)
+    if p.is_file():
+        return str(p), sanitize_name(p.stem)
+    return txt, ""
+
+
+def _pad_palette(raw_pal):
+    pal = list(raw_pal or [])
+    if len(pal) < 48:
+        pal.extend([0] * (48 - len(pal)))
+    else:
+        pal = pal[:48]
+    return pal
+
+
+QUANT_MODES = ["Best (K-means)", "Balanced (MedianCut)", "Fast (Octree)"]
+DITHER_MODES = ["Bayer (sharp)", "Subtle (dither)", "No dithering"]
+
+_RGB_WEIGHTS = np.array([1.4142135, 2.0, 1.7320508], dtype=np.float32)
+_BAYER_BASE = (
+    np.array(
+        [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]],
+        dtype=np.float32,
+    )
+    / 16.0
+    - 0.5
+)
+_BAYER_CACHE: dict[tuple[int, int, float], np.ndarray] = {}
+_PAIR_I, _PAIR_J = np.triu_indices(6, k=1)
+
+
+def parse_timecode(text: str) -> float | None:
+    s = text.strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"Invalid time '{text}'. Use SS, MM:SS, or HH:MM:SS.")
+    try:
+        vals = [float(p.replace(",", ".")) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"Invalid time '{text}'. Use SS, MM:SS, or HH:MM:SS.") from exc
+    if any(v < 0 for v in vals):
+        raise ValueError("Time cannot be negative.")
+    sec = 0.0
+    for v in vals:
+        sec = sec * 60.0 + v
+    return sec
+
+
+def _apply_color_mode_pil(im: Image.Image, color_mode: str) -> Image.Image:
+    if color_mode == "Vivid +25%":
+        im = ImageEnhance.Color(im).enhance(1.25)
+        return ImageEnhance.Contrast(im).enhance(1.05)
+    if color_mode == "Very vivid +50%":
+        im = ImageEnhance.Color(im).enhance(1.50)
+        return ImageEnhance.Contrast(im).enhance(1.08)
+    return im
+
+
+def _get_bayer(h: int, w: int, strength: float) -> np.ndarray:
+    key = (h, w, strength)
+    b = _BAYER_CACHE.get(key)
+    if b is None:
+        b = np.tile(_BAYER_BASE * strength, ((h + 3) // 4, (w + 3) // 4))[:h, :w, None]
+        _BAYER_CACHE[key] = b
+    return b
+
+
+def _dither_strength(dither_mode: str) -> float:
+    if dither_mode == "No dithering":
+        return 0.0
+    if dither_mode == "Subtle (dither)":
+        return 11.0
+    return 18.0
+
+
+def _map_to_palette_np(im: Image.Image, raw_pal: list[int], dither_mode: str) -> np.ndarray:
+    pal_f = np.array(raw_pal, dtype=np.float32).reshape(16, 3) * _RGB_WEIGHTS
+    p_norm = (pal_f * pal_f).sum(axis=1)
+    arr_f = np.asarray(im, dtype=np.float32)
+    strength = _dither_strength(dither_mode)
+    if strength > 0.0:
+        arr_f = arr_f + _get_bayer(im.height, im.width, strength)
+    arr_w = (arr_f * _RGB_WEIGHTS).reshape(-1, 3)
+    return np.argmin(p_norm - 2.0 * (arr_w @ pal_f.T), axis=1).astype(np.uint8).reshape(im.height, im.width)
+
+
+def _fast_quantize_frame(im: Image.Image, quant_mode: str, dither_mode: str) -> tuple[np.ndarray, list[int]]:
+    if quant_mode == "Fast (Octree)":
+        dither = Image.Dither.NONE if dither_mode == "No dithering" else Image.Dither.FLOYDSTEINBERG
+        q = im.quantize(colors=16, method=Image.Quantize.FASTOCTREE, dither=dither)
+        return np.asarray(q, dtype=np.uint8), _pad_palette(q.getpalette())
+
+    kmeans = 1 if quant_mode == "Best (K-means)" else 0
+    sw, sh = max(16, im.width // 4), max(16, im.height // 4)
+    pal_im = im.resize((sw, sh), Image.Resampling.NEAREST).quantize(
+        colors=16, method=Image.Quantize.MEDIANCUT, kmeans=kmeans, dither=Image.Dither.NONE
+    )
+    raw_pal = _pad_palette(pal_im.getpalette())
+    return _map_to_palette_np(im, raw_pal, dither_mode), raw_pal
+
+
+def _ffmpeg_dither_arg(dither_mode: str) -> str:
+    if dither_mode == "No dithering":
+        return "none"
+    if dither_mode == "Subtle (dither)":
+        return "bayer:bayer_scale=3"
+    return "floyd_steinberg"
+
+
+def make_dist_lut(pal_arr: np.ndarray) -> np.ndarray:
+    rmean = (pal_arr[:, None, 0] + pal_arr[None, :, 0]) >> 1
+    dr = pal_arr[:, None, 0] - pal_arr[None, :, 0]
+    dg = pal_arr[:, None, 1] - pal_arr[None, :, 1]
+    db = pal_arr[:, None, 2] - pal_arr[None, :, 2]
+    return ((((512 + rmean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rmean) * db * db) >> 8)).astype(np.int32)
+
+
+_IDX_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
+def encode_frame_np(q_img_or_arr, dist_lut: np.ndarray, w: int, h: int, ascii_mode: bool):
+    arr = q_img_or_arr if isinstance(q_img_or_arr, np.ndarray) else np.asarray(q_img_or_arr, dtype=np.uint8)
+    c = arr.reshape(h, 3, w, 2).transpose(0, 2, 1, 3).reshape(-1, 6)
+
+    freq = (c[:, :, None] == c[:, None, :]).sum(axis=2, dtype=np.uint8)
+    idx = _IDX_CACHE.setdefault((h, w), np.arange(h * w, dtype=np.intp))
+    fg = c[idx, np.argmax(freq, axis=1)]
+    freq2 = np.where(c == fg[:, None], 0, freq)
+    bg_idx = np.argmax(freq2, axis=1)
+    bg = np.where(freq2[idx, bg_idx] == 0, fg, c[idx, bg_idx])
+
+    multi = np.any((c != fg[:, None]) & (c != bg[:, None]), axis=1)
+    if np.any(multi):
+        cm = c[multi]
+        ca = cm[:, _PAIR_I]
+        cb = cm[:, _PAIR_J]
+        err = np.minimum(dist_lut[cm[:, None, :], ca[:, :, None]], dist_lut[cm[:, None, :], cb[:, :, None]]).sum(axis=2)
+        best_p = np.argmin(err, axis=1)
+        m_idx = np.arange(cm.shape[0])
+        fg = fg.copy()
+        bg = bg.copy()
+        fg[multi] = ca[m_idx, best_p]
+        bg[multi] = cb[m_idx, best_p]
+
+    u = (dist_lut[c, fg[:, None]] <= dist_lut[c, bg[:, None]]).astype(np.uint8)
+    mask = u[:, 0] | (u[:, 1] << 1) | (u[:, 2] << 2) | (u[:, 3] << 3) | (u[:, 4] << 4) | (u[:, 5] << 5)
+    flip = (mask & 32) != 0
+
+    fg_final = np.where(flip, bg, fg).reshape(h, w)
+    bg_final = np.where(flip, fg, bg).reshape(h, w)
+    mask_final = np.where(flip, (~mask) & 0x1F, mask & 0x1F).astype(np.uint8).reshape(h, w)
+
+    if ascii_mode:
+        sp = np.full((h, 1), 32, dtype=np.uint8)
+        nl = np.full((h, 1), 10, dtype=np.uint8)
+        out = np.concatenate(
+            [(35 + mask_final), sp, HEX_LUT[fg_final], sp, HEX_LUT[bg_final], nl],
+            axis=1,
+        )
+        return out.tobytes().decode("ascii")
+
+    out = np.empty((h, w * 3), dtype=np.uint8)
+    out[:, :w] = 128 + mask_final
+    out[:, w : 2 * w] = HEX_LUT[fg_final]
+    out[:, 2 * w :] = HEX_LUT[bg_final]
+    return out.tobytes()
+
+
+def _reconstruct_teletext_rgb(mask: np.ndarray, fg: np.ndarray, bg: np.ndarray, pal_rgb: np.ndarray, w: int, h: int) -> np.ndarray:
+    px_idx = np.empty((h * 3, w * 2), dtype=np.uint8)
+    px_idx[0::3, 0::2] = np.where((mask & 1) != 0, fg, bg)
+    px_idx[0::3, 1::2] = np.where((mask & 2) != 0, fg, bg)
+    px_idx[1::3, 0::2] = np.where((mask & 4) != 0, fg, bg)
+    px_idx[1::3, 1::2] = np.where((mask & 8) != 0, fg, bg)
+    px_idx[2::3, 0::2] = np.where((mask & 16) != 0, fg, bg)
+    px_idx[2::3, 1::2] = bg
+    return pal_rgb[px_idx]
+
+
+def decode_teletext_to_rgb(frame_bytes: bytes, pal_rgb: np.ndarray, w: int, h: int) -> np.ndarray:
+    raw = np.frombuffer(frame_bytes, dtype=np.uint8).reshape(h, w * 3)
+    mask = raw[:, :w] - 128
+    fg = HEX_INV_LUT[raw[:, w : 2 * w]]
+    bg = HEX_INV_LUT[raw[:, 2 * w :]]
+    return _reconstruct_teletext_rgb(mask, fg, bg, pal_rgb, w, h)
+
+
+def decode_dat_frames(dat_path: Path) -> tuple[list[np.ndarray], np.ndarray, int, int, int]:
+    lines = dat_path.read_text(encoding="ascii").splitlines()
+    parts = lines[0].split()
+    w, h = int(parts[0]), int(parts[1])
+    if len(parts) >= 4:
+        n_frames = int(parts[2])
+        delay_ms = max(20, int(float(parts[3]) * 1000))
+    else:
+        n_frames = 1
+        delay_ms = 1000
+    pal_rgb = np.array([[int(x) for x in lines[1 + i].split()] for i in range(16)], dtype=np.uint8)
+    frames = []
+    for fi in range(n_frames):
+        base = 17 + fi * h
+        mask = np.empty((h, w), dtype=np.uint8)
+        fg = np.empty((h, w), dtype=np.uint8)
+        bg = np.empty((h, w), dtype=np.uint8)
+        for r in range(h):
+            m_s, f_s, b_s = lines[base + r].split(" ")
+            mask[r] = np.frombuffer(m_s.encode("ascii"), dtype=np.uint8) - 35
+            fg[r] = HEX_INV_LUT[np.frombuffer(f_s.encode("ascii"), dtype=np.uint8)]
+            bg[r] = HEX_INV_LUT[np.frombuffer(b_s.encode("ascii"), dtype=np.uint8)]
+        frames.append(_reconstruct_teletext_rgb(mask, fg, bg, pal_rgb, w, h))
+    return frames, pal_rgb, w, h, delay_ms
+
+
+def decode_dat_to_rgb(dat_path: Path) -> tuple[np.ndarray, np.ndarray, int, int]:
+    frames, pal_rgb, w, h, _ = decode_dat_frames(dat_path)
+    return frames[0], pal_rgb, w, h
+
+
+def _fit_rgb(im: Image.Image, pw: int, ph: int, stretch: bool) -> Image.Image:
+    rgb = im.convert("RGB")
+    if stretch:
+        return rgb.resize((pw, ph), Image.Resampling.LANCZOS)
+    scale = min(pw / rgb.width, ph / rgb.height)
+    nw, nh = max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))
+    resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (pw, ph), (0, 0, 0))
+    canvas.paste(resized, ((pw - nw) // 2, (ph - nh) // 2))
+    return canvas
+
+
+def sync_dfpwm_to_pocket(audio_out: Path, out_dir: Path) -> None:
+    """Optionally link or copy newly converted .dfpwm into a configured Pocket Computer directory."""
+    if not POCKET_OUT_DIR:
+        return
+    try:
+        pocket_dir = Path(POCKET_OUT_DIR)
+        if out_dir.resolve() != Path(DEFAULT_OUT_DIR).resolve():
+            return
+        if not pocket_dir.is_dir() or not audio_out.is_file():
+            return
+        dst = pocket_dir / audio_out.name
+        dst.unlink(missing_ok=True)
+        try:
+            os.link(audio_out, dst)
+        except OSError:
+            shutil.copy2(audio_out, dst)
+    except OSError:
+        pass
+
+
+DENOISE_MODES = ["Strong (clean)", "Medium", "Off"]
+
+
+def audio_filter_args(gain_mode: str, denoise: str | bool = "Strong (clean)") -> list[str]:
+    mode = "Medium" if denoise is True else ("Off" if denoise is False else denoise)
+    filters = []
+    if mode == "Strong (clean)":
+        filters.extend(["highpass=f=110", "lowpass=f=7000", "afftdn=nr=22:nf=-20", "agate=threshold=-38dB:ratio=6:attack=10:release=120"])
+        max_gain = 5
+    elif mode == "Medium":
+        filters.extend(["highpass=f=90", "lowpass=f=8500", "afftdn=nr=14:nf=-22"])
+        max_gain = 8
+    else:
+        max_gain = 10
+
+    if gain_mode == "Auto (loud)":
+        filters.append(f"dynaudnorm=f=150:g=15:p=0.92:m={max_gain},alimiter=limit=0.98")
+    elif gain_mode == "+6 dB":
+        filters.append("volume=6dB,alimiter=limit=0.98")
+    elif gain_mode == "+12 dB":
+        filters.append("volume=12dB,alimiter=limit=0.98")
+    elif gain_mode == "+18 dB":
+        filters.append("volume=18dB,alimiter=limit=0.98")
+    return ["-af", ",".join(filters)] if filters else []
+
+
+def video_color_filter(color_mode: str) -> str:
+    if color_mode == "Vivid +25%":
+        return ",eq=saturation=1.25:contrast=1.05"
+    if color_mode == "Very vivid +50%":
+        return ",eq=saturation=1.50:contrast=1.08"
+    return ""
+
+
+def _read_exact(stream, n: int) -> bytes:
+    chunks = []
+    rem = n
+    while rem > 0:
+        chunk = stream.read(rem)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        rem -= len(chunk)
+    return b"".join(chunks)
+
+
+def _trim_args(start_sec: float | None, end_sec: float | None) -> tuple[list[str], list[str], float | None]:
+    pre: list[str] = []
+    post: list[str] = []
+    dur: float | None = None
+    if start_sec is not None:
+        pre = ["-ss", f"{start_sec:.3f}"]
+    if end_sec is not None:
+        s = start_sec or 0.0
+        if end_sec <= s:
+            raise ValueError("End time ('To') must be greater than start time ('From').")
+        dur = end_sec - s
+        post = ["-t", f"{dur:.3f}"]
+    return pre, post, dur
+
+
+def _start_audio_proc(ffmpeg: str, src: Path, audio_out: Path, gain_mode: str, denoise: str | bool = "Strong (clean)", start_sec: float | None = None, end_sec: float | None = None):
+    pre_ss, post_t, _ = _trim_args(start_sec, end_sec)
+    return subprocess.Popen(
+        [ffmpeg, "-y", *pre_ss, "-i", str(src), *post_t, "-vn", *audio_filter_args(gain_mode, denoise), "-ac", "1", "-ar", "48000", "-c:a", "dfpwm", "-f", "dfpwm", str(audio_out)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
+    )
+
+
+def _stream_encode_frames(
+    ffmpeg_cmd: list[str],
+    frame_stride: int,
+    enc_fn,
+    video_out: Path,
+    header_fn,
+    extra_header: bytes,
+    fps: int,
+    workers: int,
+    on_progress,
+    pct_start: int = 5,
+    err_label: str = "ffmpeg decode",
+    cancel_event: threading.Event | None = None,
+    est_frames_override: int | None = None,
+) -> int:
+    proc = subprocess.Popen(
+        ffmpeg_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=frame_stride * 8,
+        creationflags=NO_WINDOW,
+    )
+    est_n = [est_frames_override or 0]
+    stderr_lines: list[str] = []
+    dur_re = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+    def _drain_stderr():
+        assert proc.stderr is not None
+        for raw_line in proc.stderr:
+            line = raw_line.decode("utf-8", errors="replace").rstrip()
+            stderr_lines.append(line)
+            if len(stderr_lines) > 40:
+                del stderr_lines[0]
+            if est_n[0] == 0:
+                m = dur_re.search(line)
+                if m:
+                    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    est_n[0] = max(1, int(secs * fps))
+
+    stderr_t = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_t.start()
+
+    span = 97 - pct_start
+
+    def _report(done_cnt: int):
+        if est_n[0] > 0:
+            pct = min(97, pct_start + int(done_cnt / est_n[0] * span))
+            on_progress(pct, 100, f"Encoding frames {done_cnt}/{est_n[0]}...")
+        else:
+            pct = min(95, pct_start + int((95 - pct_start) * (1 - 1 / (1 + done_cnt / 200))))
+            on_progress(pct, 100, f"Encoding frames {done_cnt}...")
+
+    pending: deque = deque()
+    max_in_flight = workers * 3
+    done = 0
+
+    try:
+        with video_out.open("wb") as wf, ThreadPoolExecutor(max_workers=workers) as ex:
+            wf.write(b"\x00" * 6)
+            if extra_header:
+                wf.write(extra_header)
+            assert proc.stdout is not None
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled("Conversion cancelled.")
+                buf = _read_exact(proc.stdout, frame_stride)
+                if len(buf) < frame_stride:
+                    break
+                pending.append(ex.submit(enc_fn, buf))
+                if len(pending) >= max_in_flight:
+                    wf.write(pending.popleft().result())
+                    done += 1
+                    if done % 32 == 0:
+                        _report(done)
+
+            while pending:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled("Conversion cancelled.")
+                wf.write(pending.popleft().result())
+                done += 1
+                if done % 32 == 0:
+                    _report(done)
+            if done > 0 and done % 32 != 0:
+                _report(done)
+
+            proc.stdout.close()
+            proc.wait()
+            stderr_t.join(timeout=2)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Error in {err_label}:\n" + "\n".join(stderr_lines)[-500:])
+            if done <= 0:
+                raise RuntimeError("Failed to extract any frames from the video.")
+            wf.seek(0)
+            wf.write(header_fn(done))
+        return done
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+        video_out.unlink(missing_ok=True)
+        raise
+
+
+def _video_vf_chain(fps_arg: str, pw: int, ph: int, stretch: bool, color_mode: str) -> str:
+    color_f = video_color_filter(color_mode)
+    sharp = ",unsharp=3:3:0.35:3:3:0.0"
+    if stretch:
+        return f"{fps_arg},scale={pw}:{ph}:flags=lanczos{sharp}{color_f}"
+    return f"{fps_arg},scale={pw}:{ph}:flags=lanczos:force_original_aspect_ratio=decrease{sharp}{color_f},format=rgb24,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black"
+
+
+def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stretch: bool, on_progress, gain_mode: str = "Auto (loud)", denoise: str | bool = "Strong (clean)", per_frame_palette: bool = True, color_mode: str = "Vivid +25%", quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", start_sec: float | None = None, end_sec: float | None = None, cancel_event: threading.Event | None = None):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    w, h, fps = 164, 81, 20
+    pw, ph = w * 2, h * 3
+    frame_px = pw * ph
+    pre_ss, post_t, trim_dur = _trim_args(start_sec, end_sec)
+    est_override = max(1, int(trim_dur * fps)) if trim_dur is not None else None
+
+    audio_out = out_dir / f"{name}.dfpwm"
+    audio_proc = _start_audio_proc(ffmpeg, src, audio_out, gain_mode, denoise, start_sec, end_sec) if include_audio else None
+    audio_msg = ""
+    completed = False
+
+    try:
+        vf_base = _video_vf_chain(f"fps={fps}", pw, ph, stretch, color_mode)
+        video_out = out_dir / f"{name}.bin"
+        workers = os.cpu_count() or 8
+
+        if per_frame_palette:
+            on_progress(5, 100, "Starting video decoding...")
+
+            def _enc_buf(buf: bytes) -> bytes:
+                im = Image.frombytes("RGB", (pw, ph), buf)
+                q_idx, raw_pal = _fast_quantize_frame(im, quant_mode, dither_mode)
+                pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+                return bytes(raw_pal) + encode_frame_np(q_idx, make_dist_lut(pal_arr), w, h, ascii_mode=False)
+
+            n = _stream_encode_frames(
+                [ffmpeg, "-y", *pre_ss, "-i", str(src), *post_t, "-an", "-vf", vf_base, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                frame_px * 3,
+                _enc_buf,
+                video_out,
+                lambda cnt: bytes([w, h, fps | 128, (cnt >> 16) & 255, (cnt >> 8) & 255, cnt & 255]),
+                b"",
+                fps,
+                workers,
+                on_progress,
+                pct_start=5,
+                err_label="ffmpeg decode",
+                cancel_event=cancel_event,
+                est_frames_override=est_override,
+            )
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                pal_png = Path(tmp) / "pal.png"
+
+                on_progress(10, 100, "Computing 16-color palette (ffmpeg)...")
+                vf_pal = _video_vf_chain("fps=4", pw, ph, stretch, color_mode) + ",palettegen=max_colors=16:reserve_transparent=0:stats_mode=diff"
+                res_p = subprocess.run(
+                    [ffmpeg, "-y", *pre_ss, "-i", str(src), *post_t, "-an", "-vf", vf_pal, str(pal_png)],
+                    capture_output=True,
+                    text=True,
+                    creationflags=NO_WINDOW,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled("Conversion cancelled.")
+                if res_p.returncode != 0:
+                    raise RuntimeError(f"FFmpeg palettegen error:\n{res_p.stderr[-500:]}")
+
+                with Image.open(pal_png) as pim:
+                    prgb = pim.convert("RGB")
+                    raw_pal = []
+                    for i in range(16):
+                        r, g, b = prgb.getpixel((i, 0))
+                        raw_pal.extend((r, g, b))
+                pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+                dist_lut = make_dist_lut(pal_arr)
+
+                on_progress(25, 100, "Quantizing and encoding frames...")
+
+                def _enc_buf(buf: bytes) -> bytes:
+                    arr = np.frombuffer(buf[:frame_px], dtype=np.uint8).reshape(ph, pw) & 0x0F
+                    return encode_frame_np(arr, dist_lut, w, h, ascii_mode=False)
+
+                n = _stream_encode_frames(
+                    [ffmpeg, "-y", *pre_ss, "-i", str(src), "-i", str(pal_png), *post_t, "-an", "-lavfi", f"{vf_base}[x];[x][1:v]paletteuse=dither={_ffmpeg_dither_arg(dither_mode)}", "-f", "rawvideo", "-pix_fmt", "pal8", "pipe:1"],
+                    frame_px + 1024,
+                    _enc_buf,
+                    video_out,
+                    lambda cnt: bytes([w, h, fps, (cnt >> 16) & 255, (cnt >> 8) & 255, cnt & 255]),
+                    bytes(raw_pal),
+                    fps,
+                    workers,
+                    on_progress,
+                    pct_start=25,
+                    err_label="ffmpeg paletteuse",
+                    cancel_event=cancel_event,
+                    est_frames_override=est_override,
+                )
+
+        if audio_proc is not None:
+            if audio_proc.poll() is None:
+                on_progress(98, 100, "Finalizing audio...")
+            while audio_proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled("Conversion cancelled.")
+                time.sleep(0.1)
+            if audio_proc.returncode == 0 and audio_out.exists() and audio_out.stat().st_size > 0:
+                sync_dfpwm_to_pocket(audio_out, out_dir)
+                audio_msg = f" + {name}.dfpwm"
+            elif audio_out.exists():
+                audio_out.unlink(missing_ok=True)
+        completed = True
+    finally:
+        if audio_proc is not None and audio_proc.poll() is None:
+            audio_proc.terminate()
+            audio_proc.wait()
+        if not completed and include_audio:
+            audio_out.unlink(missing_ok=True)
+
+    return f"Done: {name}.bin{audio_msg} ({n} frames @ {fps} FPS)"
+
+
+def convert_gif(src: Path, out_dir: Path, name: str, stretch: bool, on_progress, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%", cancel_event: threading.Event | None = None):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    w, h = 164, 81
+    pw, ph = w * 2, h * 3
+
+    on_progress(10, 100, "Loading GIF...")
+    frames: list[Image.Image] = []
+    with Image.open(src) as im:
+        total = getattr(im, "n_frames", 1)
+        step = max(1, (total + 59) // 60)
+        raw_dur = im.info.get("duration", 100) or 100
+        delay = max(0.10, round((raw_dur * step) / 1000.0, 2))
+
+        for idx in range(0, total, step):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ConversionCancelled("Conversion cancelled.")
+            im.seek(idx)
+            frames.append(_apply_color_mode_pil(_fit_rgb(im, pw, ph, stretch), color_mode))
+
+    on_progress(35, 100, "Computing palette...")
+    sample_step = max(1, len(frames) // 24)
+    sampled = frames[::sample_step][:24]
+    sheet = Image.new("RGB", (pw, ph * len(sampled)))
+    for i, fr in enumerate(sampled):
+        sheet.paste(fr, (0, i * ph))
+
+    q_method = Image.Quantize.FASTOCTREE if quant_mode == "Fast (Octree)" else Image.Quantize.MEDIANCUT
+    q_kmeans = 1 if quant_mode == "Best (K-means)" else 0
+    pal_img = sheet.quantize(colors=16, method=q_method, kmeans=q_kmeans, dither=Image.Dither.NONE)
+    raw_pal = _pad_palette(pal_img.getpalette())
+    pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+    dist_lut = make_dist_lut(pal_arr)
+
+    def _enc_gif_frame(fr: Image.Image) -> str:
+        q_idx = _map_to_palette_np(fr, raw_pal, dither_mode)
+        return encode_frame_np(q_idx, dist_lut, w, h, ascii_mode=True)
+
+    out_file = out_dir / f"{name}.dat"
+    workers = os.cpu_count() or 8
+    try:
+        with out_file.open("w", encoding="ascii", newline="\n") as f, ThreadPoolExecutor(max_workers=workers) as ex:
+            f.write(f"{w} {h} {len(frames)} {delay}\n")
+            for r, g, b in pal_arr:
+                f.write(f"{r} {g} {b}\n")
+            for idx, row_txt in enumerate(ex.map(_enc_gif_frame, frames)):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled("Conversion cancelled.")
+                f.write(row_txt)
+                pct = 40 + int((idx + 1) / len(frames) * 60)
+                on_progress(pct, 100, f"Encoding frame {idx + 1}/{len(frames)}...")
+    except Exception:
+        out_file.unlink(missing_ok=True)
+        raise
+
+    return f"Done: {name}.dat ({len(frames)} frames)"
+
+
+def convert_image(src_or_img, out_dir: Path, name: str, w: int, h: int, stretch: bool, on_progress, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%"):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pw, ph = w * 2, h * 3
+    on_progress(30, 100, "Converting image...")
+
+    if isinstance(src_or_img, Image.Image):
+        canvas = _apply_color_mode_pil(_fit_rgb(src_or_img, pw, ph, stretch), color_mode)
+    else:
+        with Image.open(src_or_img) as im:
+            canvas = _apply_color_mode_pil(_fit_rgb(im, pw, ph, stretch), color_mode)
+
+    q_idx, raw_pal = _fast_quantize_frame(canvas, quant_mode, dither_mode)
+    pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+    text_rows = encode_frame_np(q_idx, make_dist_lut(pal_arr), w, h, ascii_mode=True)
+
+    out_file = out_dir / f"{name}.dat"
+    with out_file.open("w", encoding="ascii", newline="\n") as f:
+        f.write(f"{w} {h}\n")
+        for r, g, b in pal_arr:
+            f.write(f"{r} {g} {b}\n")
+        f.write(text_rows)
+
+    on_progress(100, 100, "Done!")
+    return f"Done: {name}.dat ({pw}x{ph} px)"
+
+
+def convert_audio(src: Path, out_dir: Path, name: str, on_progress, gain_mode: str = "Auto (loud)", denoise: str | bool = "Strong (clean)", start_sec: float | None = None, end_sec: float | None = None, cancel_event: threading.Event | None = None):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    audio_out = out_dir / f"{name}.dfpwm"
+    pre_ss, post_t, _ = _trim_args(start_sec, end_sec)
+
+    on_progress(20, 100, "Converting audio (.dfpwm)...")
+    proc = subprocess.Popen(
+        [ffmpeg, "-y", *pre_ss, "-i", str(src), *post_t, "-vn", *audio_filter_args(gain_mode, denoise), "-ac", "1", "-ar", "48000", "-c:a", "dfpwm", "-f", "dfpwm", str(audio_out)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=NO_WINDOW,
+    )
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                proc.wait()
+                audio_out.unlink(missing_ok=True)
+                raise ConversionCancelled("Conversion cancelled.")
+            time.sleep(0.1)
+        stderr_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.returncode != 0 or not audio_out.exists() or audio_out.stat().st_size == 0:
+            audio_out.unlink(missing_ok=True)
+            raise RuntimeError(f"Audio conversion error:\n{stderr_txt[-500:]}")
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+        raise
+
+    sync_dfpwm_to_pocket(audio_out, out_dir)
+    on_progress(100, 100, "Done!")
+    return f"Done: {name}.dfpwm ({audio_out.stat().st_size / 1024:.1f} KB)"
+
+
+def _probe_video_duration(ffmpeg: str, src: Path) -> float:
+    res = subprocess.run(
+        [ffmpeg, "-i", str(src)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        creationflags=NO_WINDOW,
+    )
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+    if not m:
+        return 0.0
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
+def _render_short_video_preview(
+    src: Path,
+    start_sec: float,
+    duration_sec: float,
+    stretch: bool,
+    per_frame_palette: bool,
+    color_mode: str,
+    quant_mode: str = "Best (K-means)",
+    dither_mode: str = "Bayer (sharp)",
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    w, h, fps = 164, 81, 20
+    pw, ph = w * 2, h * 3
+    frame_px = pw * ph
+    max_frames = max(1, int(duration_sec * fps))
+    vf_base = _video_vf_chain(f"fps={fps}", pw, ph, stretch, color_mode)
+    workers = os.cpu_count() or 8
+
+    if per_frame_palette:
+        stride = frame_px * 3
+        proc = subprocess.Popen(
+            [ffmpeg, "-y", "-ss", f"{start_sec:.2f}", "-t", f"{duration_sec:.2f}", "-i", str(src), "-an", "-vf", vf_base, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=stride * 8,
+            creationflags=NO_WINDOW,
+        )
+        raw_frames = []
+        assert proc.stdout is not None
+        while len(raw_frames) < max_frames:
+            buf = _read_exact(proc.stdout, stride)
+            if len(buf) < stride:
+                break
+            raw_frames.append(buf)
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait()
+
+        def _enc_dec(buf: bytes) -> tuple[np.ndarray, np.ndarray]:
+            im = Image.frombytes("RGB", (pw, ph), buf)
+            q_idx, raw_pal = _fast_quantize_frame(im, quant_mode, dither_mode)
+            pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+            pal_u8 = pal_arr.astype(np.uint8)
+            fb = encode_frame_np(q_idx, make_dist_lut(pal_arr), w, h, ascii_mode=False)
+            return decode_teletext_to_rgb(fb, pal_u8, w, h), pal_u8
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(_enc_dec, raw_frames)), fps
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pal_png = Path(tmp) / "pal.png"
+        vf_pal = _video_vf_chain("fps=4", pw, ph, stretch, color_mode) + ",palettegen=max_colors=16:reserve_transparent=0:stats_mode=diff"
+        res_p = subprocess.run(
+            [ffmpeg, "-y", "-ss", f"{start_sec:.2f}", "-t", f"{duration_sec:.2f}", "-i", str(src), "-an", "-vf", vf_pal, str(pal_png)],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+        )
+        if res_p.returncode != 0:
+            raise RuntimeError(f"FFmpeg palettegen error:\n{res_p.stderr[-500:]}")
+        with Image.open(pal_png) as pim:
+            prgb = pim.convert("RGB")
+            raw_pal = []
+            for i in range(16):
+                r, g, b = prgb.getpixel((i, 0))
+                raw_pal.extend((r, g, b))
+        pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+        pal_u8 = pal_arr.astype(np.uint8)
+        dist_lut = make_dist_lut(pal_arr)
+
+        stride = frame_px + 1024
+        proc = subprocess.Popen(
+            [ffmpeg, "-y", "-ss", f"{start_sec:.2f}", "-t", f"{duration_sec:.2f}", "-i", str(src), "-i", str(pal_png), "-an", "-lavfi", f"{vf_base}[x];[x][1:v]paletteuse=dither={_ffmpeg_dither_arg(dither_mode)}", "-f", "rawvideo", "-pix_fmt", "pal8", "pipe:1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=stride * 8,
+            creationflags=NO_WINDOW,
+        )
+        raw_frames = []
+        assert proc.stdout is not None
+        while len(raw_frames) < max_frames:
+            buf = _read_exact(proc.stdout, stride)
+            if len(buf) < stride:
+                break
+            raw_frames.append(buf)
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait()
+
+        def _enc_dec_pal8(buf: bytes) -> tuple[np.ndarray, np.ndarray]:
+            arr = np.frombuffer(buf[:frame_px], dtype=np.uint8).reshape(ph, pw) & 0x0F
+            fb = encode_frame_np(arr, dist_lut, w, h, ascii_mode=False)
+            return decode_teletext_to_rgb(fb, pal_u8, w, h), pal_u8
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(_enc_dec_pal8, raw_frames)), fps
+
+
+def _render_short_audio_preview(
+    src: Path,
+    start_sec: float,
+    duration_sec: float,
+    gain_mode: str = "Auto (loud)",
+    denoise: str | bool = "Strong (clean)",
+) -> bytes | None:
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dfpwm = Path(tmp) / "preview.dfpwm"
+        res = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-ss",
+                f"{start_sec:.2f}",
+                "-t",
+                f"{duration_sec:.2f}",
+                "-i",
+                str(src),
+                "-vn",
+                *audio_filter_args(gain_mode, denoise),
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-c:a",
+                "dfpwm",
+                "-f",
+                "dfpwm",
+                str(tmp_dfpwm),
+            ],
+            capture_output=True,
+            creationflags=NO_WINDOW,
+        )
+        if res.returncode != 0 or not tmp_dfpwm.is_file() or tmp_dfpwm.stat().st_size == 0:
+            return None
+        return _decode_dfpwm_to_pcm(tmp_dfpwm)
+
+
+def _render_image_preview(src: Path, w: int, h: int, stretch: bool, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%") -> tuple[np.ndarray, np.ndarray]:
+    pw, ph = w * 2, h * 3
+    with Image.open(src) as im:
+        canvas = _apply_color_mode_pil(_fit_rgb(im, pw, ph, stretch), color_mode)
+    q_idx, raw_pal = _fast_quantize_frame(canvas, quant_mode, dither_mode)
+    pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+    pal_u8 = pal_arr.astype(np.uint8)
+    fb = encode_frame_np(q_idx, make_dist_lut(pal_arr), w, h, ascii_mode=False)
+    return decode_teletext_to_rgb(fb, pal_u8, w, h), pal_u8
+
+
+def _render_gif_preview(src: Path, stretch: bool, max_frames: int = 100, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%") -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
+    w, h = 164, 81
+    pw, ph = w * 2, h * 3
+    frames: list[Image.Image] = []
+    with Image.open(src) as im:
+        total = getattr(im, "n_frames", 1)
+        step = max(1, (total + max_frames - 1) // max_frames)
+        raw_dur = im.info.get("duration", 100) or 100
+        delay = max(0.05, (raw_dur * step) / 1000.0)
+        fps = max(1, min(20, round(1.0 / delay)))
+
+        for idx in range(0, total, step):
+            im.seek(idx)
+            frames.append(_apply_color_mode_pil(_fit_rgb(im, pw, ph, stretch), color_mode))
+            if len(frames) >= max_frames:
+                break
+
+    sample_step = max(1, len(frames) // 24)
+    sampled = frames[::sample_step][:24]
+    sheet = Image.new("RGB", (pw, ph * len(sampled)))
+    for i, fr in enumerate(sampled):
+        sheet.paste(fr, (0, i * ph))
+
+    q_method = Image.Quantize.FASTOCTREE if quant_mode == "Fast (Octree)" else Image.Quantize.MEDIANCUT
+    q_kmeans = 1 if quant_mode == "Best (K-means)" else 0
+    pal_img = sheet.quantize(colors=16, method=q_method, kmeans=q_kmeans, dither=Image.Dither.NONE)
+    raw_pal = _pad_palette(pal_img.getpalette())
+    pal_arr = np.array(raw_pal, dtype=np.int32).reshape(16, 3)
+    pal_u8 = pal_arr.astype(np.uint8)
+    dist_lut = make_dist_lut(pal_arr)
+
+    out = []
+    for fr in frames:
+        q_idx = _map_to_palette_np(fr, raw_pal, dither_mode)
+        fb = encode_frame_np(q_idx, dist_lut, w, h, ascii_mode=False)
+        out.append((decode_teletext_to_rgb(fb, pal_u8, w, h), pal_u8))
+    return out, fps
+
+
+def run_self_test():
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    res = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, creationflags=NO_WINDOW)
+    if res.returncode != 0:
+        raise RuntimeError("Bundled ffmpeg -version failed")
+    with tempfile.TemporaryDirectory() as tmp:
+        img = Image.new("RGB", (64, 64), (200, 100, 50))
+        convert_image(img, Path(tmp), "test", 164, 81, True, lambda *_: None)
+        lines = (Path(tmp) / "test.dat").read_text(encoding="ascii").splitlines()
+        assert len(lines) == 1 + 16 + 81
+        assert lines[0] == "164 81"
+
+        q = img.resize((328, 243)).quantize(colors=16, method=Image.Quantize.MAXCOVERAGE)
+        pal_arr = np.array(_pad_palette(q.getpalette()), dtype=np.int32).reshape(16, 3)
+        raw_bin = encode_frame_np(q, make_dist_lut(pal_arr), 164, 81, ascii_mode=False)
+        assert len(raw_bin) == 164 * 81 * 3
+
+        rgb_bin = decode_teletext_to_rgb(raw_bin, pal_arr.astype(np.uint8), 164, 81)
+        assert rgb_bin.shape == (243, 328, 3) and rgb_bin.dtype == np.uint8
+        rgb_dat, _, dw, dh = decode_dat_to_rgb(Path(tmp) / "test.dat")
+        assert (dw, dh) == (164, 81) and rgb_dat.shape == (243, 328, 3) and rgb_dat.dtype == np.uint8
+        devs = list_audio_output_devices()
+        assert len(devs) >= 1 and devs[0][0] == WAVE_MAPPER
+        ap = PcmAudioPlayer(b"\x00\x00" * 48000)
+        assert ap.duration() == 1.0
+    assert is_url("https://youtu.be/dQw4w9WgXcQ")
+    assert is_url("http://www.youtube.com/watch?v=test")
+    assert not is_url(r"C:\video\test.mp4")
+    assert parse_timecode("") is None
+    assert parse_timecode("45") == 45.0
+    assert parse_timecode("1:30") == 90.0
+    assert parse_timecode("01:02:03.5") == 3723.5
+    sat_img = _apply_color_mode_pil(Image.new("RGB", (8, 8), (200, 100, 50)), "Vivid +25%")
+    assert sat_img.size == (8, 8)
+    pal16 = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255] + [128, 128, 128] * 12
+    mapped = _map_to_palette_np(Image.new("RGB", (6, 6), (250, 10, 10)), pal16, "No dithering")
+    assert mapped.shape == (6, 6) and int(mapped[0, 0]) == 1
+    cell3 = np.array([[1, 1], [1, 2], [3, 3]], dtype=np.uint8)
+    pal_arr3 = np.array(pal16, dtype=np.int32).reshape(16, 3)
+    enc3 = encode_frame_np(cell3, make_dist_lut(pal_arr3), 1, 1, ascii_mode=False)
+    assert len(enc3) == 3
+    import yt_dlp
+    assert hasattr(yt_dlp, "YoutubeDL")
+    print("SELF-TEST OK")
+
+
+WAVE_MAPPER = 0xFFFFFFFF
+
+
+class _WAVEOUTCAPSW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("vDriverVersion", wintypes.UINT),
+        ("szPname", wintypes.WCHAR * 32),
+        ("dwFormats", wintypes.DWORD),
+        ("wChannels", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+        ("dwSupport", wintypes.DWORD),
+    ]
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wintypes.WORD),
+        ("nChannels", wintypes.WORD),
+        ("nSamplesPerSec", wintypes.DWORD),
+        ("nAvgBytesPerSec", wintypes.DWORD),
+        ("nBlockAlign", wintypes.WORD),
+        ("wBitsPerSample", wintypes.WORD),
+        ("cbSize", wintypes.WORD),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_void_p),
+        ("dwBufferLength", wintypes.DWORD),
+        ("dwBytesRecorded", wintypes.DWORD),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", wintypes.DWORD),
+        ("dwLoops", wintypes.DWORD),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_size_t),
+    ]
+
+
+_winmm = ctypes.windll.winmm
+_winmm.waveOutGetNumDevs.argtypes = []
+_winmm.waveOutGetNumDevs.restype = wintypes.UINT
+_winmm.waveOutGetDevCapsW.argtypes = [wintypes.UINT, ctypes.POINTER(_WAVEOUTCAPSW), wintypes.UINT]
+_winmm.waveOutGetDevCapsW.restype = wintypes.UINT
+_winmm.waveOutOpen.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.UINT, ctypes.POINTER(_WAVEFORMATEX), ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+_winmm.waveOutOpen.restype = wintypes.UINT
+_winmm.waveOutPrepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+_winmm.waveOutPrepareHeader.restype = wintypes.UINT
+_winmm.waveOutWrite.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+_winmm.waveOutWrite.restype = wintypes.UINT
+_winmm.waveOutReset.argtypes = [wintypes.HANDLE]
+_winmm.waveOutReset.restype = wintypes.UINT
+_winmm.waveOutUnprepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+_winmm.waveOutUnprepareHeader.restype = wintypes.UINT
+_winmm.waveOutClose.argtypes = [wintypes.HANDLE]
+_winmm.waveOutClose.restype = wintypes.UINT
+
+
+def list_audio_output_devices() -> list[tuple[int, str]]:
+    out = [(WAVE_MAPPER, "Default (Windows)")]
+    try:
+        n = _winmm.waveOutGetNumDevs()
+        for i in range(n):
+            caps = _WAVEOUTCAPSW()
+            if _winmm.waveOutGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                out.append((i, caps.szPname))
+    except Exception:
+        pass
+    return out
+
+
+def _decode_dfpwm_to_pcm(dfpwm_path: Path) -> bytes:
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    res = subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "dfpwm", "-ar", "48000", "-ac", "1", "-i", str(dfpwm_path), "-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1"],
+        capture_output=True,
+        creationflags=NO_WINDOW,
+    )
+    if res.returncode != 0 or not res.stdout:
+        raise RuntimeError("Error decoding .dfpwm audio.")
+    return res.stdout
+
+
+class PcmAudioPlayer:
+    def __init__(self, pcm: bytes, sample_rate: int = 48000, device_id: int = WAVE_MAPPER):
+        self.pcm = pcm
+        self.sample_rate = sample_rate
+        self.device_id = device_id
+        self._hwo: wintypes.HANDLE | None = None
+        self._hdr: _WAVEHDR | None = None
+        self._buf = None
+        self._lock = threading.Lock()
+
+    def duration(self) -> float:
+        return len(self.pcm) / (self.sample_rate * 2)
+
+    def set_device(self, device_id: int):
+        self.device_id = device_id
+
+    def _stop_locked(self):
+        if self._hwo is not None:
+            _winmm.waveOutReset(self._hwo)
+            if self._hdr is not None:
+                _winmm.waveOutUnprepareHeader(self._hwo, ctypes.byref(self._hdr), ctypes.sizeof(self._hdr))
+            _winmm.waveOutClose(self._hwo)
+            self._hwo = None
+        self._hdr = None
+        self._buf = None
+
+    def play_from(self, sec: float):
+        with self._lock:
+            self._stop_locked()
+            byte_off = max(0, int(sec * self.sample_rate) * 2)
+            if byte_off >= len(self.pcm):
+                return
+            slice_bytes = self.pcm[byte_off:]
+            buf = ctypes.create_string_buffer(slice_bytes, len(slice_bytes))
+            sr = self.sample_rate
+            wfx = _WAVEFORMATEX(1, 1, sr, sr * 2, 2, 16, 0)
+            hwo = wintypes.HANDLE()
+            rc = _winmm.waveOutOpen(ctypes.byref(hwo), self.device_id, ctypes.byref(wfx), 0, 0, 0)
+            if rc != 0:
+                raise RuntimeError(f"waveOutOpen error {rc}")
+            hdr = _WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_void_p)
+            hdr.dwBufferLength = len(slice_bytes)
+            rc = _winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            if rc != 0:
+                _winmm.waveOutClose(hwo)
+                raise RuntimeError(f"waveOutPrepareHeader error {rc}")
+            rc = _winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            if rc != 0:
+                _winmm.waveOutReset(hwo)
+                _winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                _winmm.waveOutClose(hwo)
+                raise RuntimeError(f"waveOutWrite error {rc}")
+            self._buf = buf
+            self._hdr = hdr
+            self._hwo = hwo
+
+    def stop(self):
+        with self._lock:
+            self._stop_locked()
+
+
+DARK = {
+    "bg": "#11141a",
+    "card": "#1a1f29",
+    "input": "#232a36",
+    "border": "#2d3544",
+    "fg": "#e6edf3",
+    "muted": "#8b949e",
+    "accent": "#3b82f6",
+    "accent_hover": "#2563eb",
+    "danger": "#dc2626",
+    "danger_hover": "#b91c1c",
+}
+
+
+def apply_dark_titlebar(win: tk.Misc) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        val = ctypes.c_int(1)
+        dwm = ctypes.windll.dwmapi
+        for attr in (20, 19):
+            dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), ctypes.c_uint(attr), ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
+
+
+def style_dark_window(win: tk.Misc) -> None:
+    win.configure(bg=DARK["bg"])
+    apply_dark_titlebar(win)
+
+
+def style_dark_scale(scale: tk.Scale, bg: str | None = None) -> None:
+    scale.configure(
+        bg=bg or DARK["bg"],
+        fg=DARK["fg"],
+        troughcolor=DARK["input"],
+        activebackground=DARK["accent"],
+        highlightthickness=0,
+        bd=0,
+        sliderrelief="flat",
+    )
+
+
+def setup_dark_theme(root: tk.Tk) -> None:
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    root.configure(bg=DARK["bg"])
+    root.option_add("*Font", ("Segoe UI", 9))
+    root.option_add("*TCombobox*Listbox*Background", DARK["input"])
+    root.option_add("*TCombobox*Listbox*Foreground", DARK["fg"])
+    root.option_add("*TCombobox*Listbox*selectBackground", DARK["accent"])
+    root.option_add("*TCombobox*Listbox*selectForeground", "#ffffff")
+
+    style.configure(".", background=DARK["bg"], foreground=DARK["fg"], bordercolor=DARK["border"], darkcolor=DARK["border"], lightcolor=DARK["border"])
+    style.configure("TFrame", background=DARK["bg"])
+    style.configure("Card.TFrame", background=DARK["card"], bordercolor=DARK["border"], borderwidth=1, relief="solid")
+    style.configure("TLabel", background=DARK["bg"], foreground=DARK["fg"])
+    style.configure("Title.TLabel", background=DARK["bg"], foreground="#ffffff", font=("Segoe UI", 13, "bold"))
+    style.configure("Subtitle.TLabel", background=DARK["bg"], foreground=DARK["muted"], font=("Segoe UI", 9))
+    style.configure("Card.TLabel", background=DARK["card"], foreground=DARK["fg"])
+    style.configure("Section.TLabel", background=DARK["card"], foreground="#93c5fd", font=("Segoe UI", 9, "bold"))
+    style.configure("Muted.TLabel", background=DARK["card"], foreground=DARK["muted"], font=("Segoe UI", 8))
+
+    style.configure("TEntry", fieldbackground=DARK["input"], foreground=DARK["fg"], insertcolor=DARK["fg"], bordercolor=DARK["border"], padding=4)
+    style.configure("TCombobox", fieldbackground=DARK["input"], background=DARK["input"], foreground=DARK["fg"], arrowcolor=DARK["fg"], bordercolor=DARK["border"], padding=4)
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", DARK["input"]), ("disabled", DARK["bg"])],
+        selectbackground=[("readonly", DARK["input"])],
+        selectforeground=[("readonly", DARK["fg"])],
+        background=[("active", DARK["border"]), ("readonly", DARK["input"])],
+        foreground=[("disabled", DARK["muted"])],
+    )
+
+    style.configure("TCheckbutton", background=DARK["bg"], foreground=DARK["fg"], indicatorcolor=DARK["input"], indicatorrelief="flat")
+    style.map("TCheckbutton", background=[("active", DARK["bg"])], indicatorcolor=[("selected", DARK["accent"]), ("!selected", DARK["input"])])
+    style.configure("Card.TCheckbutton", background=DARK["card"], foreground=DARK["fg"], indicatorcolor=DARK["input"], indicatorrelief="flat")
+    style.map("Card.TCheckbutton", background=[("active", DARK["card"])], indicatorcolor=[("selected", DARK["accent"]), ("!selected", DARK["input"])])
+
+    style.configure("TButton", background=DARK["input"], foreground=DARK["fg"], bordercolor=DARK["border"], padding=(10, 5), relief="flat")
+    style.map("TButton", background=[("active", DARK["border"]), ("disabled", DARK["bg"])], foreground=[("disabled", DARK["muted"])])
+
+    style.configure("Primary.TButton", background=DARK["accent"], foreground="#ffffff", bordercolor=DARK["accent"], padding=(14, 6), font=("Segoe UI", 9, "bold"), relief="flat")
+    style.map("Primary.TButton", background=[("active", DARK["accent_hover"]), ("disabled", DARK["input"])], foreground=[("disabled", DARK["muted"])])
+
+    style.configure("Danger.TButton", background=DARK["input"], foreground="#fca5a5", bordercolor=DARK["border"], padding=(10, 6), relief="flat")
+    style.map("Danger.TButton", background=[("active", DARK["danger"]), ("!disabled", "#3b1d24"), ("disabled", DARK["bg"])], foreground=[("active", "#ffffff"), ("disabled", DARK["muted"])])
+
+    style.configure("Preset.TButton", background=DARK["card"], foreground="#cbd5e1", bordercolor=DARK["border"], padding=(8, 3), font=("Segoe UI", 8), relief="flat")
+    style.map("Preset.TButton", background=[("active", DARK["border"])])
+
+    style.configure("Horizontal.TProgressbar", troughcolor=DARK["input"], background=DARK["accent"], bordercolor=DARK["border"], lightcolor=DARK["accent"], darkcolor=DARK["accent"], thickness=10)
+    apply_dark_titlebar(root)
+
+
+def _fmt_mmss(sec: float) -> str:
+    s = max(0, int(sec))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _rgb_to_photo(rgb: np.ndarray) -> ImageTk.PhotoImage:
+    im = Image.fromarray(rgb, mode="RGB")
+    if im.width <= 360:
+        im = im.resize((im.width * 2, im.height * 2), Image.Resampling.NEAREST)
+    return ImageTk.PhotoImage(im)
+
+
+def _init_palette_canvas(canvas: tk.Canvas, width: int) -> list[int]:
+    cw = max(16, width)
+    step = cw / 16.0
+    return [canvas.create_rectangle(i * step, 0, (i + 1) * step, 18, fill="#000000", outline="") for i in range(16)]
+
+
+def _update_palette_canvas(canvas: tk.Canvas, rect_ids: list[int], pal_rgb: np.ndarray):
+    for i, rid in enumerate(rect_ids):
+        r, g, b = int(pal_rgb[i, 0]), int(pal_rgb[i, 1]), int(pal_rgb[i, 2])
+        canvas.itemconfig(rid, fill=f"#{r:02x}{g:02x}{b:02x}")
+
+
+def open_bin_preview(parent: tk.Tk, bin_path: Path, audio_path: Path | None = None):
+    fh = bin_path.open("rb")
+    hdr = fh.read(6)
+    if len(hdr) < 6:
+        fh.close()
+        messagebox.showerror("Error", "Invalid .bin file.")
+        return
+    w, h, fps_flag, b3, b4, b5 = hdr
+    n = (b3 << 16) | (b4 << 8) | b5
+    per_frame = (fps_flag & 128) != 0
+    fps = max(1, fps_flag & 127)
+    if n <= 0:
+        fh.close()
+        messagebox.showerror("Error", "Video contains no frames.")
+        return
+
+    global_pal = np.frombuffer(fh.read(48), dtype=np.uint8).reshape(16, 3) if not per_frame else None
+    data_offset = 6 if per_frame else 54
+    frame_len = (48 + w * h * 3) if per_frame else (w * h * 3)
+
+    if audio_path is None:
+        cand = bin_path.with_suffix(".dfpwm")
+        if cand.is_file():
+            audio_path = cand
+
+    win = tk.Toplevel(parent)
+    win.title(f"In-Game Preview: {bin_path.name}")
+    win.resizable(False, False)
+    style_dark_window(win)
+
+    disp_w = w * 4 if w * 2 <= 360 else w * 2
+    img_lbl = tk.Label(win, bg="black")
+    img_lbl.pack(padx=8, pady=(8, 4))
+
+    pal_canvas = tk.Canvas(win, width=disp_w, height=18, highlightthickness=0, bg="black")
+    pal_canvas.pack(padx=8, pady=(0, 6))
+    pal_rects = _init_palette_canvas(pal_canvas, disp_w)
+    if not per_frame and global_pal is not None:
+        _update_palette_canvas(pal_canvas, pal_rects, global_pal)
+
+    ctrl = ttk.Frame(win)
+    ctrl.pack(fill="x", padx=8, pady=(0, 4))
+
+    audio_ctrl = ttk.Frame(win)
+    audio_ctrl.pack(fill="x", padx=8, pady=(0, 8))
+
+    devices = list_audio_output_devices()
+    dev_names = [name for _, name in devices]
+    dev_map = {name: did for did, name in devices}
+
+    mute_var = tk.BooleanVar(value=False)
+    dev_var = tk.StringVar(value=dev_names[0])
+    audio_var = tk.StringVar(value="No audio")
+    info_var = tk.StringVar()
+
+    state = {
+        "idx": 0,
+        "playing": True,
+        "after_id": None,
+        "photo": None,
+        "scrubbing": False,
+        "origin_t": time.perf_counter(),
+        "origin_idx": 0,
+        "audio": None,
+        "audio_gen": 0,
+        "device_id": dev_map[dev_names[0]],
+    }
+
+    def show_frame(idx: int):
+        idx = max(0, min(n - 1, idx))
+        state["idx"] = idx
+        fh.seek(data_offset + idx * frame_len)
+        raw = fh.read(frame_len)
+        if len(raw) < frame_len:
+            return
+        if per_frame:
+            pal = np.frombuffer(raw[:48], dtype=np.uint8).reshape(16, 3)
+            fb = raw[48:]
+            _update_palette_canvas(pal_canvas, pal_rects, pal)
+        else:
+            assert global_pal is not None
+            pal = global_pal
+            fb = raw
+        rgb = decode_teletext_to_rgb(fb, pal, w, h)
+        photo = _rgb_to_photo(rgb)
+        state["photo"] = photo
+        img_lbl.configure(image=photo)
+        scale.set(idx)
+        info_var.set(f"{_fmt_mmss(idx / fps)} / {_fmt_mmss(n / fps)} (frame {idx + 1}/{n} @ {fps} FPS)")
+
+    def start_audio_at(sec: float):
+        ap = state["audio"]
+        if ap is not None and state["playing"] and not mute_var.get() and not state["scrubbing"]:
+            try:
+                ap.play_from(sec)
+            except Exception as exc:
+                audio_var.set(f"Output error: {exc}")
+
+    def stop_audio():
+        ap = state["audio"]
+        if ap is not None:
+            ap.stop()
+
+    def load_audio(path: Path):
+        state["audio_gen"] += 1
+        my_gen = state["audio_gen"]
+        stop_audio()
+        state["audio"] = None
+        audio_var.set(f"Loading audio: {path.name}...")
+
+        def bg():
+            try:
+                pcm = _decode_dfpwm_to_pcm(path)
+                ap = PcmAudioPlayer(pcm, device_id=state["device_id"])
+            except Exception as exc:
+                err_txt = str(exc)
+                parent.after(0, lambda: win.winfo_exists() and my_gen == state["audio_gen"] and audio_var.set(f"Audio error: {err_txt[:40]}"))
+                return
+
+            def apply():
+                if not win.winfo_exists() or my_gen != state["audio_gen"]:
+                    return
+                state["audio"] = ap
+                audio_var.set(f"Audio: {path.name} ({_fmt_mmss(ap.duration())})")
+                start_audio_at(state["idx"] / fps)
+
+            parent.after(0, apply)
+
+        threading.Thread(target=bg, daemon=True).start()
+
+    def on_dev_change(_e=None):
+        state["device_id"] = dev_map[dev_var.get()]
+        ap = state["audio"]
+        if ap is not None:
+            ap.set_device(state["device_id"])
+            if state["playing"] and not mute_var.get() and not state["scrubbing"]:
+                start_audio_at(state["idx"] / fps)
+
+    def choose_audio():
+        p = filedialog.askopenfilename(
+            parent=win,
+            title="Select .dfpwm audio",
+            initialdir=str(bin_path.parent),
+            filetypes=[("DFPWM audio", "*.dfpwm"), ("All files", "*.*")],
+        )
+        if p:
+            load_audio(Path(p))
+
+    def on_mute():
+        if mute_var.get():
+            stop_audio()
+        else:
+            start_audio_at(state["idx"] / fps)
+
+    def toggle_play():
+        state["playing"] = not state["playing"]
+        btn_play.configure(text="Pause" if state["playing"] else "Play")
+        if state["playing"]:
+            state["origin_idx"] = state["idx"]
+            state["origin_t"] = time.perf_counter()
+            start_audio_at(state["idx"] / fps)
+            tick()
+        else:
+            stop_audio()
+
+    def on_scrub_press(_e):
+        state["scrubbing"] = True
+        stop_audio()
+
+    def on_seek(_val):
+        if not state["scrubbing"]:
+            return
+        idx = int(float(_val))
+        show_frame(idx)
+        state["origin_idx"] = idx
+        state["origin_t"] = time.perf_counter()
+
+    def on_scrub_release(_e):
+        idx = int(float(scale.get()))
+        if idx != state["idx"]:
+            show_frame(idx)
+        state["scrubbing"] = False
+        state["origin_idx"] = state["idx"]
+        state["origin_t"] = time.perf_counter()
+        start_audio_at(state["idx"] / fps)
+
+    btn_play = ttk.Button(ctrl, text="Pause", width=8, command=toggle_play)
+    btn_play.pack(side="left")
+
+    scale = tk.Scale(ctrl, from_=0, to=max(0, n - 1), orient="horizontal", showvalue=False, command=on_seek)
+    style_dark_scale(scale)
+    scale.pack(side="left", fill="x", expand=True, padx=8)
+    scale.bind("<ButtonPress-1>", on_scrub_press)
+    scale.bind("<ButtonRelease-1>", on_scrub_release)
+
+    ttk.Label(ctrl, textvariable=info_var).pack(side="right")
+
+    ttk.Button(audio_ctrl, text="Audio...", command=choose_audio).pack(side="left")
+    ttk.Checkbutton(audio_ctrl, text="Mute", variable=mute_var, command=on_mute).pack(side="left", padx=(8, 8))
+    ttk.Label(audio_ctrl, text="Output:").pack(side="left")
+    dev_cb = ttk.Combobox(audio_ctrl, textvariable=dev_var, values=dev_names, state="readonly", width=26)
+    dev_cb.pack(side="left", padx=(4, 8))
+    dev_cb.bind("<<ComboboxSelected>>", on_dev_change)
+    ttk.Label(audio_ctrl, textvariable=audio_var).pack(side="left")
+
+    def tick():
+        if not state["playing"] or not win.winfo_exists():
+            return
+        if not state["scrubbing"]:
+            now = time.perf_counter()
+            target = state["origin_idx"] + int((now - state["origin_t"]) * fps)
+            if target >= n:
+                target = 0
+                state["origin_idx"] = 0
+                state["origin_t"] = now
+                start_audio_at(0.0)
+            if target != state["idx"]:
+                show_frame(target)
+        state["after_id"] = win.after(max(10, int(500 / fps)), tick)
+
+    def on_close():
+        state["playing"] = False
+        state["audio_gen"] += 1
+        stop_audio()
+        if state["after_id"] is not None:
+            win.after_cancel(state["after_id"])
+        fh.close()
+        win.destroy()
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    show_frame(0)
+    if audio_path is not None and audio_path.is_file():
+        load_audio(audio_path)
+    state["after_id"] = win.after(max(10, int(500 / fps)), tick)
+
+
+def open_dfpwm_preview(parent: tk.Tk, dfpwm_path: Path):
+    win = tk.Toplevel(parent)
+    win.title(f"Audio Player: {dfpwm_path.name}")
+    win.resizable(False, False)
+    style_dark_window(win)
+
+    body = ttk.Frame(win, padding=12)
+    body.pack(fill="both", expand=True)
+
+    info_var = tk.StringVar(value=f"Loading {dfpwm_path.name}...")
+    ttk.Label(body, textvariable=info_var).pack(anchor="w", pady=(0, 8))
+
+    devices = list_audio_output_devices()
+    dev_names = [name for _, name in devices]
+    dev_map = {name: did for did, name in devices}
+    dev_var = tk.StringVar(value=dev_names[0])
+
+    ctrl = ttk.Frame(body)
+    ctrl.pack(fill="x", pady=(0, 6))
+
+    out_row = ttk.Frame(body)
+    out_row.pack(fill="x")
+
+    state = {
+        "audio": None,
+        "playing": True,
+        "pos": 0.0,
+        "origin_t": time.perf_counter(),
+        "origin_pos": 0.0,
+        "after_id": None,
+        "scrubbing": False,
+        "closed": False,
+        "device_id": dev_map[dev_names[0]],
+    }
+
+    def safe_play(sec: float):
+        ap = state["audio"]
+        if ap is None:
+            return
+        try:
+            ap.play_from(sec)
+        except Exception as exc:
+            info_var.set(f"Output error: {exc}")
+
+    def on_dev_change(_e=None):
+        state["device_id"] = dev_map[dev_var.get()]
+        ap = state["audio"]
+        if ap is not None:
+            ap.set_device(state["device_id"])
+            if state["playing"] and not state["scrubbing"]:
+                safe_play(state["pos"])
+
+    def sync_ui():
+        ap = state["audio"]
+        if ap is None or not win.winfo_exists():
+            return
+        dur = max(0.1, ap.duration())
+        pos = max(0.0, min(dur, state["pos"]))
+        scale.set(pos)
+        info_var.set(f"{dfpwm_path.name}  |  {_fmt_mmss(pos)} / {_fmt_mmss(dur)}")
+
+    def toggle_play():
+        ap = state["audio"]
+        if ap is None:
+            return
+        state["playing"] = not state["playing"]
+        btn_play.configure(text="Pause" if state["playing"] else "Play")
+        if state["playing"]:
+            if state["pos"] >= ap.duration():
+                state["pos"] = 0.0
+            state["origin_pos"] = state["pos"]
+            state["origin_t"] = time.perf_counter()
+            safe_play(state["pos"])
+            tick()
+        else:
+            ap.stop()
+
+    def on_scrub_press(_e):
+        state["scrubbing"] = True
+        if state["audio"] is not None:
+            state["audio"].stop()
+
+    def on_seek(_val):
+        if not state["scrubbing"] or state["audio"] is None:
+            return
+        state["pos"] = float(_val)
+        state["origin_pos"] = state["pos"]
+        state["origin_t"] = time.perf_counter()
+        sync_ui()
+
+    def on_scrub_release(_e):
+        state["pos"] = float(scale.get())
+        state["scrubbing"] = False
+        sync_ui()
+        ap = state["audio"]
+        if ap is not None and state["playing"]:
+            state["origin_pos"] = state["pos"]
+            state["origin_t"] = time.perf_counter()
+            safe_play(state["pos"])
+
+    btn_play = ttk.Button(ctrl, text="Pause", width=8, command=toggle_play)
+    btn_play.pack(side="left")
+
+    scale = tk.Scale(ctrl, from_=0, to=1, orient="horizontal", length=340, showvalue=False, resolution=0.1, command=on_seek)
+    style_dark_scale(scale)
+    scale.pack(side="left", fill="x", expand=True, padx=(8, 0))
+    scale.bind("<ButtonPress-1>", on_scrub_press)
+    scale.bind("<ButtonRelease-1>", on_scrub_release)
+
+    ttk.Label(out_row, text="Output:").pack(side="left")
+    dev_cb = ttk.Combobox(out_row, textvariable=dev_var, values=dev_names, state="readonly", width=32)
+    dev_cb.pack(side="left", padx=(6, 0))
+    dev_cb.bind("<<ComboboxSelected>>", on_dev_change)
+
+    def tick():
+        if not state["playing"] or not win.winfo_exists():
+            return
+        ap = state["audio"]
+        if ap is not None and not state["scrubbing"]:
+            dur = ap.duration()
+            pos = state["origin_pos"] + (time.perf_counter() - state["origin_t"])
+            if pos >= dur:
+                pos = 0.0
+                state["origin_pos"] = 0.0
+                state["origin_t"] = time.perf_counter()
+                safe_play(0.0)
+            state["pos"] = pos
+            sync_ui()
+        state["after_id"] = win.after(100, tick)
+
+    def bg():
+        try:
+            pcm = _decode_dfpwm_to_pcm(dfpwm_path)
+            ap = PcmAudioPlayer(pcm, device_id=state["device_id"])
+        except Exception as exc:
+            err_txt = str(exc)
+            parent.after(0, lambda: win.winfo_exists() and info_var.set(f"Error: {err_txt}"))
+            return
+
+        def apply():
+            if state["closed"] or not win.winfo_exists():
+                return
+            state["audio"] = ap
+            scale.configure(to=max(0.1, ap.duration()))
+            state["origin_pos"] = 0.0
+            state["origin_t"] = time.perf_counter()
+            sync_ui()
+            if state["playing"]:
+                safe_play(0.0)
+                tick()
+
+        parent.after(0, apply)
+
+    def on_close():
+        state["closed"] = True
+        state["playing"] = False
+        if state["after_id"] is not None:
+            win.after_cancel(state["after_id"])
+        if state["audio"] is not None:
+            state["audio"].stop()
+        win.destroy()
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    threading.Thread(target=bg, daemon=True).start()
+
+
+def open_dat_preview(parent: tk.Tk, dat_path: Path):
+    try:
+        frames, pal_rgb, w, h, delay_ms = decode_dat_frames(dat_path)
+    except Exception as exc:
+        messagebox.showerror("Error", f"Could not load .dat:\n{exc}")
+        return
+
+    win = tk.Toplevel(parent)
+    win.title(f"In-Game Preview: {dat_path.name}")
+    win.resizable(False, False)
+    style_dark_window(win)
+
+    disp_w = w * 4 if w * 2 <= 360 else w * 2
+    img_lbl = tk.Label(win, bg="black")
+    img_lbl.pack(padx=8, pady=(8, 4))
+
+    pal_canvas = tk.Canvas(win, width=disp_w, height=18, highlightthickness=0, bg="black")
+    pal_canvas.pack(padx=8, pady=(0, 6))
+    pal_rects = _init_palette_canvas(pal_canvas, disp_w)
+    _update_palette_canvas(pal_canvas, pal_rects, pal_rgb)
+
+    photos = [_rgb_to_photo(fr) for fr in frames]
+    img_lbl.configure(image=photos[0])
+    win._photos = photos  # keep references
+
+    info = ttk.Label(win, text=f"{w * 2}x{h * 3} px ({w}x{h} chars) | 16 colors" + (f" | {len(frames)} frames" if len(frames) > 1 else ""))
+    info.pack(padx=8, pady=(0, 8))
+
+    if len(frames) > 1:
+        state = {"idx": 0, "after_id": None}
+
+        def tick():
+            if not win.winfo_exists():
+                return
+            state["idx"] = (state["idx"] + 1) % len(photos)
+            img_lbl.configure(image=photos[state["idx"]])
+            state["after_id"] = win.after(delay_ms, tick)
+
+        def on_close():
+            if state["after_id"] is not None:
+                win.after_cancel(state["after_id"])
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+        state["after_id"] = win.after(delay_ms, tick)
+
+
+def open_short_preview(
+    parent: tk.Tk,
+    src_path: Path,
+    stretch: bool,
+    per_frame: bool,
+    color_mode: str,
+    size_str: str,
+    quant_mode: str = "Best (K-means)",
+    dither_mode: str = "Bayer (sharp)",
+    with_audio: bool = True,
+    gain_mode: str = "Auto (loud)",
+    denoise: str | bool = "Strong (clean)",
+):
+    ext = src_path.suffix.lower()
+    if ext == ".bin":
+        open_bin_preview(parent, src_path)
+        return
+    if ext == ".dat":
+        open_dat_preview(parent, src_path)
+        return
+    if ext == ".dfpwm":
+        open_dfpwm_preview(parent, src_path)
+        return
+    if ext in AUDIO_EXTS:
+        try:
+            key = hashlib.sha1(f"{src_path}|{gain_mode}|{denoise}".encode("utf-8")).hexdigest()[:12]
+            tmp_dfpwm = _get_url_cache_dir() / f"audio_{key}.dfpwm"
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            res = subprocess.run(
+                [ffmpeg, "-y", "-i", str(src_path), "-vn", *audio_filter_args(gain_mode, denoise), "-ac", "1", "-ar", "48000", "-c:a", "dfpwm", "-f", "dfpwm", str(tmp_dfpwm)],
+                capture_output=True,
+                text=True,
+                creationflags=NO_WINDOW,
+            )
+            if res.returncode != 0 or not tmp_dfpwm.is_file() or tmp_dfpwm.stat().st_size == 0:
+                raise RuntimeError(f"Audio conversion error:\n{(res.stderr or '')[-500:]}")
+            open_dfpwm_preview(parent, tmp_dfpwm)
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))
+        return
+
+    if ext in IMAGE_EXTS:
+        w, h = (334, 166) if size_str.startswith("16x12") else (164, 81)
+        rgb, pal = _render_image_preview(src_path, w, h, stretch, quant_mode, dither_mode, color_mode)
+        win = tk.Toplevel(parent)
+        win.title(f"In-Game Preview: {src_path.name}")
+        win.resizable(False, False)
+        style_dark_window(win)
+        disp_w = w * 4 if w * 2 <= 360 else w * 2
+        photo = _rgb_to_photo(rgb)
+        lbl = tk.Label(win, image=photo, bg="black")
+        lbl.image = photo
+        lbl.pack(padx=8, pady=(8, 4))
+        pal_canvas = tk.Canvas(win, width=disp_w, height=18, highlightthickness=0, bg="black")
+        pal_canvas.pack(padx=8, pady=(0, 6))
+        pal_rects = _init_palette_canvas(pal_canvas, disp_w)
+        _update_palette_canvas(pal_canvas, pal_rects, pal)
+        ttk.Label(win, text=f"{w * 2}x{h * 3} px ({w}x{h} chars) | 16 colors").pack(padx=8, pady=(0, 8))
+        return
+
+    win = tk.Toplevel(parent)
+    is_gif = ext == ".gif"
+    win.title(f"In-Game Preview: {src_path.name}" if is_gif else f"Short Preview (5s): {src_path.name}")
+    win.resizable(False, False)
+    style_dark_window(win)
+
+    disp_w = 656
+    img_lbl = tk.Label(win, text="Loading preview...", fg="white", bg="black", width=92, height=28)
+    img_lbl.pack(padx=8, pady=(8, 4))
+
+    pal_canvas = tk.Canvas(win, width=disp_w, height=18, highlightthickness=0, bg="black")
+    pal_canvas.pack(padx=8, pady=(0, 6))
+    pal_rects = _init_palette_canvas(pal_canvas, disp_w)
+
+    ctrl = ttk.Frame(win)
+    ctrl.pack(fill="x", padx=8, pady=(0, 4 if not is_gif else 8))
+
+    devices = list_audio_output_devices()
+    dev_names = [name for _, name in devices]
+    dev_map = {name: did for did, name in devices}
+    mute_var = tk.BooleanVar(value=False)
+    dev_var = tk.StringVar(value=dev_names[0])
+    audio_status_var = tk.StringVar(value="DFPWM audio" if with_audio else "Audio off")
+
+    if not is_gif:
+        audio_ctrl = ttk.Frame(win)
+        audio_ctrl.pack(fill="x", padx=8, pady=(0, 8))
+
+    state = {
+        "frames": [],
+        "fps": 20,
+        "idx": 0,
+        "playing": True,
+        "after_id": None,
+        "gen": 0,
+        "dur": 0.0,
+        "start_sec": 0.0,
+        "origin_t": time.perf_counter(),
+        "origin_idx": 0,
+        "audio": None,
+        "device_id": dev_map[dev_names[0]],
+    }
+
+    def stop_audio():
+        if state["audio"] is not None:
+            state["audio"].stop()
+
+    def sync_audio(from_idx: int):
+        player = state["audio"]
+        if player is None or mute_var.get() or not state["playing"] or not state["frames"]:
+            return
+        try:
+            player.set_device(state["device_id"])
+            player.play_from(from_idx / max(1, state["fps"]))
+        except Exception as exc:
+            audio_status_var.set(f"Audio error: {exc}")
+
+    def show_idx(idx: int):
+        if not state["frames"] or not win.winfo_exists():
+            return
+        idx %= len(state["frames"])
+        state["idx"] = idx
+        photo, pal = state["frames"][idx]
+        img_lbl.configure(image=photo, text="", width=0, height=0)
+        _update_palette_canvas(pal_canvas, pal_rects, pal)
+
+    def tick():
+        if not state["playing"] or not win.winfo_exists():
+            return
+        if state["frames"]:
+            if is_gif:
+                show_idx(state["idx"] + 1)
+                state["after_id"] = win.after(max(20, int(1000 / max(1, state["fps"]))), tick)
+                return
+            want = state["origin_idx"] + int((time.perf_counter() - state["origin_t"]) * state["fps"])
+            if want >= len(state["frames"]):
+                state["origin_t"] = time.perf_counter()
+                state["origin_idx"] = 0
+                show_idx(0)
+                sync_audio(0)
+            elif want != state["idx"]:
+                show_idx(want)
+        state["after_id"] = win.after(15, tick)
+
+    def toggle_play():
+        state["playing"] = not state["playing"]
+        btn_play.configure(text="Pause" if state["playing"] else "Play")
+        if state["playing"]:
+            state["origin_t"] = time.perf_counter()
+            state["origin_idx"] = state["idx"]
+            sync_audio(state["idx"])
+            tick()
+        else:
+            stop_audio()
+
+    btn_play = ttk.Button(ctrl, text="Pause", width=8, command=toggle_play)
+    btn_play.pack(side="left")
+
+    info_var = tk.StringVar(value="Generating 5s preview...")
+    if not is_gif:
+        ttk.Label(ctrl, text="Time:").pack(side="left", padx=(8, 2))
+        time_scale = tk.Scale(ctrl, from_=0, to=0, orient="horizontal", showvalue=False)
+        style_dark_scale(time_scale)
+        time_scale.pack(side="left", fill="x", expand=True, padx=4)
+    else:
+        time_scale = None
+    ttk.Label(ctrl, textvariable=info_var).pack(side="right", padx=(6, 0))
+
+    if not is_gif:
+        def on_mute():
+            if mute_var.get():
+                stop_audio()
+            elif state["playing"]:
+                sync_audio(state["idx"])
+
+        def on_dev_change(_evt=None):
+            state["device_id"] = dev_map.get(dev_var.get(), WAVE_MAPPER)
+            if state["playing"] and not mute_var.get():
+                sync_audio(state["idx"])
+
+        ttk.Checkbutton(audio_ctrl, text="Mute", variable=mute_var, command=on_mute).pack(side="left")
+        ttk.Label(audio_ctrl, text="Output:").pack(side="left", padx=(10, 4))
+        dev_cb = ttk.Combobox(audio_ctrl, textvariable=dev_var, values=dev_names, state="readonly", width=32)
+        dev_cb.pack(side="left")
+        dev_cb.bind("<<ComboboxSelected>>", on_dev_change)
+        ttk.Label(audio_ctrl, textvariable=audio_status_var).pack(side="right")
+
+    def load_clip(start_sec: float):
+        state["gen"] += 1
+        my_gen = state["gen"]
+        state["start_sec"] = start_sec
+        stop_audio()
+        info_var.set("Generating preview..." if is_gif else f"Loading from {_fmt_mmss(start_sec)}...")
+
+        def bg():
+            pcm: bytes | None = None
+            try:
+                if is_gif:
+                    rendered, fps = _render_gif_preview(src_path, stretch, quant_mode=quant_mode, dither_mode=dither_mode, color_mode=color_mode)
+                else:
+                    if state["dur"] <= 0.0:
+                        state["dur"] = _probe_video_duration(imageio_ffmpeg.get_ffmpeg_exe(), src_path)
+                    if with_audio:
+                        with ThreadPoolExecutor(max_workers=2) as ex:
+                            f_vid = ex.submit(_render_short_video_preview, src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode)
+                            f_aud = ex.submit(_render_short_audio_preview, src_path, start_sec, 5.0, gain_mode, denoise)
+                            rendered, fps = f_vid.result()
+                            pcm = f_aud.result()
+                    else:
+                        rendered, fps = _render_short_video_preview(src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode)
+            except Exception as exc:
+                err_txt = str(exc)
+                parent.after(0, lambda: win.winfo_exists() and info_var.set(f"Error: {err_txt[:60]}"))
+                return
+
+            def apply():
+                if not win.winfo_exists() or my_gen != state["gen"]:
+                    return
+                if not rendered:
+                    info_var.set("No frames at this position.")
+                    return
+                stop_audio()
+                state["audio"] = PcmAudioPlayer(pcm, device_id=state["device_id"]) if pcm else None
+                if not with_audio:
+                    audio_status_var.set("Audio off")
+                elif pcm:
+                    audio_status_var.set("DFPWM audio")
+                else:
+                    audio_status_var.set("No audio")
+                state["frames"] = [(_rgb_to_photo(rgb), pal) for rgb, pal in rendered]
+                state["fps"] = fps
+                state["idx"] = 0
+                state["origin_t"] = time.perf_counter()
+                state["origin_idx"] = 0
+                if time_scale is not None and state["dur"] > 5.0:
+                    time_scale.configure(to=max(0, int(state["dur"] - 5.0)))
+                if is_gif:
+                    info_var.set(f"GIF ({len(rendered)} frames @ {fps} FPS)")
+                else:
+                    info_var.set(f"5s clip from {_fmt_mmss(start_sec)} / {_fmt_mmss(state['dur'])} | {fps} FPS")
+                show_idx(0)
+                if state["playing"] and not is_gif:
+                    sync_audio(0)
+
+            parent.after(0, apply)
+
+        threading.Thread(target=bg, daemon=True).start()
+
+    if time_scale is not None:
+        time_scale.bind("<ButtonRelease-1>", lambda _e: load_clip(float(time_scale.get())))
+
+    def on_close():
+        state["playing"] = False
+        state["gen"] += 1
+        stop_audio()
+        if state["after_id"] is not None:
+            win.after_cancel(state["after_id"])
+        win.destroy()
+
+    win.protocol("WM_DELETE_WINDOW", on_close)
+    load_clip(0.0)
+    state["after_id"] = win.after(50 if is_gif else 15, tick)
+
+
+def launch_gui():
+    root = tk.Tk()
+    root.title("CC Media Converter")
+    root.resizable(False, False)
+    setup_dark_theme(root)
+
+    frm = ttk.Frame(root, padding=16)
+    frm.grid(sticky="nsew")
+    frm.columnconfigure(0, weight=1)
+
+    src_var = tk.StringVar()
+    name_var = tk.StringVar()
+    out_var = tk.StringVar(value=DEFAULT_OUT_DIR)
+    audio_var = tk.BooleanVar(value=True)
+    stretch_var = tk.BooleanVar(value=True)
+    size_var = tk.StringVar(value="16x12 (334x166)")
+    gain_var = tk.StringVar(value="Auto (loud)")
+    denoise_var = tk.StringVar(value=DENOISE_MODES[0])
+    per_frame_var = tk.BooleanVar(value=True)
+    color_var = tk.StringVar(value="Vivid +25%")
+    quant_var = tk.StringVar(value=QUANT_MODES[0])
+    dither_var = tk.StringVar(value=DITHER_MODES[0])
+    trim_from_var = tk.StringVar()
+    trim_to_var = tk.StringVar()
+    status_var = tk.StringVar(value="Select a file, paste a URL, or press Ctrl+V / Clipboard.")
+    cancel_event = threading.Event()
+
+    def apply_preset(mode: str):
+        if mode == "best":
+            per_frame_var.set(True)
+            color_var.set("Vivid +25%")
+            quant_var.set(QUANT_MODES[0])
+            dither_var.set(DITHER_MODES[0])
+            denoise_var.set(DENOISE_MODES[0])
+            status_var.set("Preset: Best quality (K-means + Bayer).")
+        elif mode == "fast":
+            per_frame_var.set(True)
+            color_var.set("Vivid +25%")
+            quant_var.set(QUANT_MODES[2])
+            dither_var.set(DITHER_MODES[1])
+            denoise_var.set(DENOISE_MODES[1])
+            status_var.set("Preset: Fast conversion (Octree).")
+        elif mode == "small":
+            per_frame_var.set(False)
+            color_var.set("Vivid +25%")
+            quant_var.set(QUANT_MODES[1])
+            dither_var.set(DITHER_MODES[1])
+            denoise_var.set(DENOISE_MODES[0])
+            status_var.set("Preset: Small file (global palette).")
+
+    def browse_src():
+        p = filedialog.askopenfilename(
+            title="Select video, GIF, image, audio, or CC file",
+            filetypes=[
+                ("Media and CC files", "*.mp4 *.mkv *.webm *.mov *.avi *.gif *.png *.jpg *.jpeg *.webp *.bmp *.mp3 *.wav *.ogg *.flac *.m4a *.aac *.opus *.wma *.bin *.dat *.dfpwm"),
+                ("CC files", "*.bin *.dat *.dfpwm"),
+                ("All files", "*.*"),
+            ],
+        )
+        if p:
+            src_var.set(p)
+            name_var.set(sanitize_name(Path(p).stem))
+
+    def browse_out():
+        p = filedialog.askdirectory(title="Select CC computer folder", initialdir=out_var.get() or ".")
+        if p:
+            out_var.set(p)
+
+    def paste_from_clipboard(require_media: bool = False) -> bool:
+        if require_media and isinstance(root.focus_get(), (tk.Entry, ttk.Entry)):
+            try:
+                clip = ImageGrab.grabclipboard()
+            except Exception:
+                clip = None
+            if not isinstance(clip, (Image.Image, list)):
+                return False
+
+        res = load_clipboard_source(root)
+        if res is None:
+            if not require_media:
+                messagebox.showinfo("Clipboard", "Clipboard does not contain an image, file, or URL.")
+            return False
+        src_val, suggested = res
+        src_var.set(src_val)
+        name_var.set(suggested)
+        status_var.set("Pasted from clipboard.")
+        return True
+
+    # Header + Presets
+    hdr = ttk.Frame(frm)
+    hdr.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+    hdr.columnconfigure(0, weight=1)
+    title_box = ttk.Frame(hdr)
+    title_box.grid(row=0, column=0, sticky="w")
+    ttk.Label(title_box, text="CC Media Converter", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(title_box, text="CC:Tweaked  •  328x243 Teletext + DFPWM  •  YouTube / File / Clipboard", style="Subtitle.TLabel").pack(anchor="w")
+
+    preset_box = ttk.Frame(hdr)
+    preset_box.grid(row=0, column=1, sticky="e")
+    ttk.Button(preset_box, text="Best", style="Preset.TButton", command=lambda: apply_preset("best")).pack(side="left", padx=(0, 4))
+    ttk.Button(preset_box, text="Fast", style="Preset.TButton", command=lambda: apply_preset("fast")).pack(side="left", padx=(0, 4))
+    ttk.Button(preset_box, text="Small file", style="Preset.TButton", command=lambda: apply_preset("small")).pack(side="left")
+
+    # Card 1: Source & Output
+    c_src = ttk.Frame(frm, style="Card.TFrame", padding=12)
+    c_src.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+    c_src.columnconfigure(1, weight=1)
+    ttk.Label(c_src, text="SOURCE & OUTPUT", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+    ttk.Label(c_src, text="Source / URL:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+    src_entry = ttk.Entry(c_src, textvariable=src_var, width=48)
+    src_entry.grid(row=1, column=1, sticky="ew", padx=8, pady=3)
+    src_btns = ttk.Frame(c_src, style="Card.TFrame", borderwidth=0, relief="flat")
+    src_btns.grid(row=1, column=2, sticky="e", pady=3)
+    ttk.Button(src_btns, text="Browse...", command=browse_src).pack(side="left", padx=(0, 4))
+    ttk.Button(src_btns, text="Clipboard", command=paste_from_clipboard).pack(side="left")
+
+    ttk.Label(c_src, text="Menu name:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=3)
+    ttk.Entry(c_src, textvariable=name_var, width=48).grid(row=2, column=1, sticky="ew", padx=8, pady=3)
+
+    ttk.Label(c_src, text="Output folder:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
+    ttk.Entry(c_src, textvariable=out_var, width=48).grid(row=3, column=1, sticky="ew", padx=8, pady=3)
+    ttk.Button(c_src, text="Folder...", command=browse_out).grid(row=3, column=2, sticky="ew", pady=3)
+
+    # Card 2: Video & Quality
+    c_vid = ttk.Frame(frm, style="Card.TFrame", padding=12)
+    c_vid.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+    ttk.Label(c_vid, text="VIDEO & QUALITY", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+
+    r1 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
+    r1.grid(row=1, column=0, sticky="w", pady=(0, 6))
+    ttk.Label(r1, text="Colors:", style="Card.TLabel").pack(side="left")
+    ttk.Combobox(r1, textvariable=color_var, values=["Vivid +25%", "Original", "Very vivid +50%"], state="readonly", width=15).pack(side="left", padx=(4, 10))
+    ttk.Label(r1, text="Quantization:", style="Card.TLabel").pack(side="left")
+    ttk.Combobox(r1, textvariable=quant_var, values=QUANT_MODES, state="readonly", width=21).pack(side="left", padx=(4, 10))
+    ttk.Label(r1, text="Dithering:", style="Card.TLabel").pack(side="left")
+    ttk.Combobox(r1, textvariable=dither_var, values=DITHER_MODES, state="readonly", width=15).pack(side="left", padx=4)
+
+    r2 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
+    r2.grid(row=2, column=0, sticky="w", pady=(0, 6))
+    ttk.Checkbutton(r2, text="Stretch to fill", variable=stretch_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
+    ttk.Checkbutton(r2, text="Per-frame palette", variable=per_frame_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
+    ttk.Label(r2, text="Image size:", style="Card.TLabel").pack(side="left")
+    ttk.Combobox(r2, textvariable=size_var, values=["16x12 (334x166)", "8x6 (164x81)"], state="readonly", width=16).pack(side="left", padx=4)
+
+    r3 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
+    r3.grid(row=3, column=0, sticky="w")
+    ttk.Label(r3, text="Trim video  From:", style="Card.TLabel").pack(side="left")
+    ttk.Entry(r3, textvariable=trim_from_var, width=9).pack(side="left", padx=(4, 8))
+    ttk.Label(r3, text="To:", style="Card.TLabel").pack(side="left")
+    ttk.Entry(r3, textvariable=trim_to_var, width=9).pack(side="left", padx=(4, 10))
+    ttk.Label(r3, text="(e.g. 0:30 - 1:45, empty = full)", style="Muted.TLabel").pack(side="left")
+
+    # Card 3: Audio
+    c_aud = ttk.Frame(frm, style="Card.TFrame", padding=12)
+    c_aud.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+    ttk.Label(c_aud, text="AUDIO (.DFPWM)", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+    ra = ttk.Frame(c_aud, style="Card.TFrame", borderwidth=0, relief="flat")
+    ra.grid(row=1, column=0, sticky="w")
+    ttk.Checkbutton(ra, text="Include audio (.dfpwm)", variable=audio_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
+    ttk.Label(ra, text="Volume:", style="Card.TLabel").pack(side="left")
+    ttk.Combobox(ra, textvariable=gain_var, values=["Auto (loud)", "Original (0 dB)", "+6 dB", "+12 dB", "+18 dB"], state="readonly", width=16).pack(side="left", padx=(4, 12))
+    ttk.Label(ra, text="Denoise:", style="Card.TLabel").pack(side="left")
+    ttk.Combobox(ra, textvariable=denoise_var, values=DENOISE_MODES, state="readonly", width=15).pack(side="left", padx=4)
+
+    # Bottom progress + actions
+    pbar = ttk.Progressbar(frm, orient="horizontal", mode="determinate", maximum=100)
+    pbar.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+
+    act_row = ttk.Frame(frm)
+    act_row.grid(row=5, column=0, sticky="ew")
+    act_row.columnconfigure(0, weight=1)
+    ttk.Label(act_row, textvariable=status_var).grid(row=0, column=0, sticky="w", padx=(0, 8))
+
+    btn_row = ttk.Frame(act_row)
+    btn_row.grid(row=0, column=1, sticky="e")
+    btn_cancel = ttk.Button(btn_row, text="Cancel", style="Danger.TButton", state="disabled")
+    btn_cancel.pack(side="left", padx=(0, 6))
+    btn_preview = ttk.Button(btn_row, text="In-Game Preview")
+    btn_preview.pack(side="left", padx=(0, 6))
+    btn_go = ttk.Button(btn_row, text="Convert", style="Primary.TButton")
+    btn_go.pack(side="left")
+
+    def set_progress(val, maximum, text):
+        root.after(0, lambda: (pbar.configure(maximum=maximum, value=val), status_var.set(text)))
+
+    def set_busy(busy: bool):
+        st = "disabled" if busy else "normal"
+        btn_go.configure(state=st)
+        btn_preview.configure(state=st)
+        btn_cancel.configure(state="normal" if busy else "disabled")
+
+    def on_cancel():
+        cancel_event.set()
+        btn_cancel.configure(state="disabled")
+        status_var.set("Cancelling...")
+
+    def on_preview():
+        raw = src_var.get().strip()
+        if is_url(raw):
+            cancel_event.clear()
+            set_busy(True)
+            pbar.configure(value=0)
+
+            def dl_worker():
+                try:
+                    path, title = download_url_media(raw, set_progress, cancel_event)
+
+                    def done():
+                        if not name_var.get().strip():
+                            name_var.set(sanitize_name(title))
+                        set_busy(False)
+                        pbar.configure(value=0)
+                        status_var.set("Downloaded for preview.")
+                        open_short_preview(root, path, stretch_var.get(), per_frame_var.get(), color_var.get(), size_var.get(), quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
+
+                    root.after(0, done)
+                except ConversionCancelled:
+                    root.after(0, lambda: (pbar.configure(value=0), status_var.set("Download cancelled."), set_busy(False)))
+                except Exception as exc:
+                    err_txt = str(exc)
+                    root.after(0, lambda: (status_var.set("Download error."), set_busy(False), messagebox.showerror("Error", err_txt)))
+
+            threading.Thread(target=dl_worker, daemon=True).start()
+            return
+
+        src_path = Path(raw)
+        if not src_path.is_file():
+            messagebox.showerror("Error", "Select a valid source file or enter a URL.")
+            return
+        open_short_preview(root, src_path, stretch_var.get(), per_frame_var.get(), color_var.get(), size_var.get(), quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
+
+    def show_done_dialog(msg: str, out_file: Path | None):
+        dlg = tk.Toplevel(root)
+        dlg.title("Done")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+        style_dark_window(dlg)
+
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"{msg}\n\nClick [REFRESH] in Minecraft.", justify="left").pack(anchor="w", pady=(0, 12))
+
+        btns = ttk.Frame(body)
+        btns.pack(anchor="e")
+        if out_file is not None and out_file.is_file():
+            def open_full():
+                dlg.destroy()
+                if out_file.suffix.lower() == ".bin":
+                    open_bin_preview(root, out_file)
+                else:
+                    open_dat_preview(root, out_file)
+
+            ttk.Button(btns, text="Full Preview", command=open_full).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="OK", style="Primary.TButton", command=dlg.destroy).pack(side="left")
+
+    def _convert_resolved(src_path: Path, out_path: Path, name: str, start_sec: float | None, end_sec: float | None) -> tuple[str, Path | None]:
+        ext = src_path.suffix.lower()
+        if ext == ".gif":
+            return convert_gif(src_path, out_path, name, stretch_var.get(), set_progress, quant_var.get(), dither_var.get(), color_var.get(), cancel_event), out_path / f"{name}.dat"
+        if ext in IMAGE_EXTS:
+            w, h = (334, 166) if size_var.get().startswith("16x12") else (164, 81)
+            return convert_image(src_path, out_path, name, w, h, stretch_var.get(), set_progress, quant_var.get(), dither_var.get(), color_var.get()), out_path / f"{name}.dat"
+        if ext in AUDIO_EXTS:
+            return convert_audio(src_path, out_path, name, set_progress, gain_var.get(), denoise_var.get(), start_sec, end_sec, cancel_event), None
+        return convert_video(src_path, out_path, name, audio_var.get(), stretch_var.get(), set_progress, gain_var.get(), denoise_var.get(), per_frame_var.get(), color_var.get(), quant_var.get(), dither_var.get(), start_sec, end_sec, cancel_event), out_path / f"{name}.bin"
+
+    def _run_convert_task(task_fn):
+        cancel_event.clear()
+        set_busy(True)
+        pbar.configure(value=0)
+
+        def worker():
+            try:
+                msg, out_file = task_fn()
+                root.after(0, lambda: (status_var.set(msg), set_busy(False), show_done_dialog(msg, out_file)))
+            except ConversionCancelled:
+                root.after(0, lambda: (pbar.configure(value=0), status_var.set("Conversion cancelled."), set_busy(False)))
+            except Exception as exc:
+                err_txt = str(exc)
+                root.after(0, lambda: (status_var.set("Conversion error."), set_busy(False), messagebox.showerror("Error", err_txt)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_convert():
+        raw = src_var.get().strip()
+        out_path = Path(out_var.get().strip())
+        try:
+            start_sec = parse_timecode(trim_from_var.get())
+            end_sec = parse_timecode(trim_to_var.get())
+            if end_sec is not None and end_sec <= (start_sec or 0.0):
+                raise ValueError("End time ('To') must be greater than start time ('From').")
+        except ValueError as exc:
+            messagebox.showerror("Invalid Time", str(exc))
+            return
+
+        if is_url(raw):
+            custom_name = name_var.get().strip()
+
+            def url_task():
+                src_path, title = download_url_media(raw, set_progress, cancel_event)
+                name = sanitize_name(custom_name or title)
+                root.after(0, lambda n=name: name_var.set(n))
+                return _convert_resolved(src_path, out_path, name, start_sec, end_sec)
+
+            _run_convert_task(url_task)
+            return
+
+        src_path = Path(raw)
+        name = sanitize_name(name_var.get().strip() or src_path.stem)
+        name_var.set(name)
+
+        if not src_path.is_file():
+            messagebox.showerror("Error", "Select a valid source file or enter a URL.")
+            return
+        if src_path.suffix.lower() in {".bin", ".dat", ".dfpwm"}:
+            messagebox.showinfo("Info", "File is already in CC format. Click 'In-Game Preview' to play it.")
+            return
+
+        _run_convert_task(lambda: _convert_resolved(src_path, out_path, name, start_sec, end_sec))
+
+    def _on_ctrl_v(_evt):
+        if paste_from_clipboard(require_media=True):
+            return "break"
+        return None
+
+    root.bind("<Control-v>", _on_ctrl_v)
+    root.bind("<Control-V>", _on_ctrl_v)
+    btn_cancel.configure(command=on_cancel)
+    btn_preview.configure(command=on_preview)
+    btn_go.configure(command=on_convert)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        run_self_test()
+    else:
+        launch_gui()
