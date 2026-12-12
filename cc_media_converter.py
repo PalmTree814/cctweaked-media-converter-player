@@ -6,6 +6,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import atexit
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -174,7 +175,7 @@ def download_url_media(url: str, progress_cb=None, cancel_event: threading.Event
     if node_path:
         js_runtimes["node"] = {"path": node_path}
 
-    ydl_opts = {
+    base_opts = {
         "format": (
             "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[width<=480][ext=mp4]+bestaudio[ext=m4a]/"
@@ -188,38 +189,109 @@ def download_url_media(url: str, progress_cb=None, cancel_event: threading.Event
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
+        "no_color": True,
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
         "progress_hooks": [_hook],
     }
     if js_runtimes:
-        ydl_opts["js_runtimes"] = js_runtimes
-        ydl_opts["remote_components"] = ["ejs:github"]
+        base_opts["js_runtimes"] = js_runtimes
+        base_opts["remote_components"] = ["ejs:github"]
+
+    # Optional user-provided cookies.txt (next to app or in %APPDATA%\CCMediaConverter)
+    cookie_candidates = [
+        Path(sys.executable).resolve().parent / "cookies.txt",
+        Path(__file__).resolve().parent / "cookies.txt",
+        Path(os.environ.get("APPDATA") or str(Path.home())) / "CCMediaConverter" / "cookies.txt",
+    ]
+    cookie_file = next((c for c in cookie_candidates if c.is_file()), None)
+    if cookie_file is not None:
+        base_opts["cookiefile"] = str(cookie_file)
+
+    def _strip_ansi(text: str) -> str:
+        return re.sub(r"\x1b\[[0-9;]*m", "", text).strip()
+
+    def _run_ydl(opts: dict):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            file_path: Path | None = None
+            req = info.get("requested_downloads") if isinstance(info, dict) else None
+            if req and isinstance(req, list) and req[0].get("filepath"):
+                cand = Path(req[0]["filepath"])
+                if cand.is_file():
+                    file_path = cand
+            if file_path is None and isinstance(info, dict):
+                prep = Path(ydl.prepare_filename(info))
+                for cand in (prep.with_suffix(".mp4"), prep):
+                    if cand.is_file():
+                        file_path = cand
+                        break
+            if file_path is None:
+                for cand in sub_dir.iterdir():
+                    if cand.is_file() and cand.suffix.lower() != ".part":
+                        file_path = cand
+                        break
+            if file_path is None:
+                raise RuntimeError("Could not find downloaded file.")
+            title = str((info.get("title") if isinstance(info, dict) else None) or "youtube_video")
+            return file_path, title
 
     if progress_cb is not None:
         progress_cb(0, 100, "Fetching video info...")
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        file_path: Path | None = None
-        req = info.get("requested_downloads") if isinstance(info, dict) else None
-        if req and isinstance(req, list) and req[0].get("filepath"):
-            cand = Path(req[0]["filepath"])
-            if cand.is_file():
-                file_path = cand
-        if file_path is None and isinstance(info, dict):
-            prep = Path(ydl.prepare_filename(info))
-            for cand in (prep.with_suffix(".mp4"), prep):
-                if cand.is_file():
-                    file_path = cand
-                    break
-        if file_path is None:
-            for cand in sub_dir.iterdir():
-                if cand.is_file() and cand.suffix.lower() != ".part":
-                    file_path = cand
-                    break
-        if file_path is None:
-            raise RuntimeError("Could not find downloaded file.")
-        title = str((info.get("title") if isinstance(info, dict) else None) or "youtube_video")
+    attempts: list[tuple[str, dict]] = [("default", dict(base_opts))]
+    if cookie_file is None:
+        visionos_opts = {k: v for k, v in base_opts.items() if k not in ("js_runtimes", "remote_components")}
+        visionos_opts["extractor_args"] = {"youtube": {"player_client": ["visionos"]}}
+        attempts.append(("YouTube visionos", visionos_opts))
+
+        alt_client_opts = dict(base_opts)
+        alt_client_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios"]}}
+        attempts.append(("YouTube alt client", alt_client_opts))
+
+        opera_gx_dir = Path(os.environ.get("APPDATA") or "") / "Opera Software" / "Opera GX Stable"
+        if opera_gx_dir.is_dir():
+            gx_opts = dict(base_opts)
+            gx_opts["cookiesfrombrowser"] = ("opera", str(opera_gx_dir))
+            attempts.append(("Opera GX cookies", gx_opts))
+
+        for browser in ("firefox", "edge", "chrome", "brave", "opera"):
+            b_opts = dict(base_opts)
+            b_opts["cookiesfrombrowser"] = (browser,)
+            attempts.append((f"{browser} cookies", b_opts))
+
+    first_err: Exception | None = None
+    file_path: Path | None = None
+    title = "youtube_video"
+    for idx, (label, opts) in enumerate(attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ConversionCancelled("Download cancelled.")
+        if idx > 0 and progress_cb is not None:
+            progress_cb(0, 100, f"Retrying via {label}...")
+        try:
+            file_path, title = _run_ydl(opts)
+            first_err = None
+            break
+        except ConversionCancelled:
+            raise
+        except Exception as exc:
+            if first_err is None:
+                first_err = exc
+            err_lower = _strip_ansi(str(exc)).lower()
+            is_bot_or_auth = any(k in err_lower for k in ("not a bot", "sign in to confirm", "cookies", "login required"))
+            if idx == 0 and not is_bot_or_auth:
+                break
+
+    if first_err is not None or file_path is None:
+        clean_msg = _strip_ansi(str(first_err or "Download failed."))
+        if "not a bot" in clean_msg.lower() or "sign in to confirm" in clean_msg.lower():
+            clean_msg = (
+                "YouTube blocked unauthenticated download (Sign in to confirm you're not a bot).\n\n"
+                "How to fix:\n"
+                "1) Close your browser (Firefox / Chrome / Edge) and click Convert again, OR\n"
+                "2) Export YouTube cookies to:\n"
+                f"   {_settings_path().parent / 'cookies.txt'}"
+            )
+        raise RuntimeError(clean_msg) from first_err
 
     _URL_CACHE[url] = (file_path, title)
     return file_path, title
@@ -2191,19 +2263,73 @@ def open_short_preview(
     state["after_id"] = win.after(50 if is_gif else 15, tick)
 
 
+def _settings_path() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "CCMediaConverter" / "settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        p = _settings_path()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_settings(updates: dict) -> None:
+    try:
+        data = load_settings()
+        data.update(updates)
+        p = _settings_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def launch_gui():
-    root = tk.Tk()
+    import customtkinter as ctk
+
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+
+    UI = {
+        "bg": "#12151C",
+        "card": "#1A1F2B",
+        "border": "#2A3142",
+        "input": "#131722",
+        "input_border": "#2C3548",
+        "btn": "#232A3B",
+        "btn_hover": "#2F3950",
+        "btn_border": "#333E54",
+        "accent": "#2563EB",
+        "accent_hover": "#1D4ED8",
+        "danger": "#B91C1C",
+        "danger_hover": "#991B1B",
+        "fg": "#F1F5F9",
+        "muted": "#94A3B8",
+    }
+
+    root = ctk.CTk(fg_color=UI["bg"])
     root.title("CC Media Converter")
     root.resizable(False, False)
     setup_dark_theme(root)
+    root.configure(fg_color=UI["bg"])
 
-    frm = ttk.Frame(root, padding=16)
-    frm.grid(sticky="nsew")
+    saved_out = str(load_settings().get("output_dir", "")).strip()
+    initial_out = saved_out if saved_out else DEFAULT_OUT_DIR
+
+    frm = ctk.CTkFrame(root, fg_color=UI["bg"], corner_radius=0)
+    frm.grid(row=0, column=0, sticky="nsew", padx=18, pady=16)
     frm.columnconfigure(0, weight=1)
 
     src_var = tk.StringVar()
     name_var = tk.StringVar()
-    out_var = tk.StringVar(value=DEFAULT_OUT_DIR)
+    out_var = tk.StringVar(value=initial_out)
     audio_var = tk.BooleanVar(value=True)
     stretch_var = tk.BooleanVar(value=True)
     blocks_w_var = tk.StringVar(value="8")
@@ -2223,13 +2349,14 @@ def launch_gui():
     def update_res_label(*_):
         try:
             w, h = get_monitor_chars()
-            res_info_var.set(f"-> {w}x{h} chars ({w * 2}x{h * 3} px)")
+            res_info_var.set(f"({w}x{h} chars · {w * 2}x{h * 3} px)")
         except ValueError:
-            res_info_var.set("-> invalid size (1-32 blocks)")
+            res_info_var.set("(invalid: 1-32 blocks)")
 
     blocks_w_var.trace_add("write", update_res_label)
     blocks_h_var.trace_add("write", update_res_label)
     update_res_label()
+
     gain_var = tk.StringVar(value="Auto (loud)")
     denoise_var = tk.StringVar(value=DENOISE_MODES[0])
     per_frame_var = tk.BooleanVar(value=True)
@@ -2241,7 +2368,13 @@ def launch_gui():
     status_var = tk.StringVar(value="Select a file, paste a URL, or press Ctrl+V / Clipboard.")
     cancel_event = threading.Event()
 
-    def apply_preset(mode: str):
+    def persist_output_dir():
+        val = out_var.get().strip()
+        if val:
+            save_settings({"output_dir": val})
+
+    def apply_preset(label: str):
+        mode = label.lower()
         if mode == "best":
             per_frame_var.set(True)
             color_var.set("Vivid +25%")
@@ -2256,7 +2389,7 @@ def launch_gui():
             dither_var.set(DITHER_MODES[1])
             denoise_var.set(DENOISE_MODES[1])
             status_var.set("Preset: Fast conversion (Octree).")
-        elif mode == "small":
+        else:
             per_frame_var.set(False)
             color_var.set("Vivid +25%")
             quant_var.set(QUANT_MODES[1])
@@ -2278,9 +2411,12 @@ def launch_gui():
             name_var.set(sanitize_name(Path(p).stem))
 
     def browse_out():
-        p = filedialog.askdirectory(title="Select CC computer folder", initialdir=out_var.get() or ".")
+        cur = out_var.get().strip()
+        init_dir = cur if (cur and Path(cur).is_dir()) else "."
+        p = filedialog.askdirectory(title="Select CC computer folder", initialdir=init_dir)
         if p:
             out_var.set(p)
+            save_settings({"output_dir": p})
 
     def paste_from_clipboard(require_media: bool = False) -> bool:
         if require_media and isinstance(root.focus_get(), (tk.Entry, ttk.Entry)):
@@ -2302,106 +2438,289 @@ def launch_gui():
         status_var.set("Pasted from clipboard.")
         return True
 
-    # Header + Presets
-    hdr = ttk.Frame(frm)
-    hdr.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-    hdr.columnconfigure(0, weight=1)
-    title_box = ttk.Frame(hdr)
-    title_box.grid(row=0, column=0, sticky="w")
-    ttk.Label(title_box, text="CC Media Converter", style="Title.TLabel").pack(anchor="w")
-    ttk.Label(title_box, text="CC:Tweaked  •  Custom Monitor Teletext + DFPWM  •  YouTube / File / Clipboard", style="Subtitle.TLabel").pack(anchor="w")
+    font_title = ctk.CTkFont(family="Segoe UI", size=19, weight="bold")
+    font_sub = ctk.CTkFont(family="Segoe UI", size=12)
+    font_sec = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
+    font_lbl = ctk.CTkFont(family="Segoe UI", size=12)
+    font_btn = ctk.CTkFont(family="Segoe UI", size=12, weight="bold")
 
-    preset_box = ttk.Frame(hdr)
-    preset_box.grid(row=0, column=1, sticky="e")
-    ttk.Button(preset_box, text="Best", style="Preset.TButton", command=lambda: apply_preset("best")).pack(side="left", padx=(0, 4))
-    ttk.Button(preset_box, text="Fast", style="Preset.TButton", command=lambda: apply_preset("fast")).pack(side="left", padx=(0, 4))
-    ttk.Button(preset_box, text="Small file", style="Preset.TButton", command=lambda: apply_preset("small")).pack(side="left")
+    # Header + Segmented Presets
+    hdr = ctk.CTkFrame(frm, fg_color="transparent")
+    hdr.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+    hdr.columnconfigure(1, weight=1)
+
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    icon_img = None
+    for cand in (base_dir / "assets" / "icon.png", base_dir / "assets" / "icon.ico"):
+        if cand.is_file():
+            try:
+                pil_ic = Image.open(cand).convert("RGBA")
+                icon_img = ctk.CTkImage(light_image=pil_ic, dark_image=pil_ic, size=(36, 36))
+                break
+            except Exception:
+                pass
+    if icon_img is not None:
+        ctk.CTkLabel(hdr, text="", image=icon_img).grid(row=0, column=0, padx=(0, 10), sticky="w")
+
+    title_box = ctk.CTkFrame(hdr, fg_color="transparent")
+    title_box.grid(row=0, column=1, sticky="w")
+    ctk.CTkLabel(title_box, text="CC Media Converter", font=font_title, text_color=UI["fg"]).pack(anchor="w")
+    ctk.CTkLabel(
+        title_box,
+        text="CC:Tweaked  •  Teletext + DFPWM  •  YouTube / File / Clipboard",
+        font=font_sub,
+        text_color=UI["muted"],
+    ).pack(anchor="w")
+
+    preset_seg = ctk.CTkSegmentedButton(
+        hdr,
+        values=["Best", "Fast", "Small file"],
+        command=apply_preset,
+        fg_color=UI["card"],
+        selected_color=UI["accent"],
+        selected_hover_color=UI["accent_hover"],
+        unselected_color=UI["card"],
+        unselected_hover_color=UI["btn_hover"],
+        text_color=UI["fg"],
+        font=font_lbl,
+        corner_radius=10,
+        height=32,
+    )
+    preset_seg.set("Best")
+    preset_seg.grid(row=0, column=2, sticky="e", padx=(16, 0))
+
+    def make_card(row_idx: int, title: str, pady=(0, 10)):
+        card = ctk.CTkFrame(
+            frm,
+            fg_color=UI["card"],
+            border_width=1,
+            border_color=UI["border"],
+            corner_radius=14,
+        )
+        card.grid(row=row_idx, column=0, sticky="ew", pady=pady)
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=14, pady=12)
+        ctk.CTkLabel(inner, text=title, font=font_sec, text_color=UI["muted"]).pack(anchor="w", pady=(0, 8))
+        return inner
+
+    def make_entry(parent, var, width=180, placeholder=""):
+        return ctk.CTkEntry(
+            parent,
+            textvariable=var,
+            width=width,
+            height=34,
+            corner_radius=8,
+            fg_color=UI["input"],
+            border_width=1,
+            border_color=UI["input_border"],
+            text_color=UI["fg"],
+            placeholder_text=placeholder,
+            placeholder_text_color="#64748B",
+            font=font_lbl,
+        )
+
+    def make_sec_btn(parent, text, command, width=84):
+        return ctk.CTkButton(
+            parent,
+            text=text,
+            command=command,
+            width=width,
+            height=34,
+            corner_radius=8,
+            fg_color=UI["btn"],
+            hover_color=UI["btn_hover"],
+            border_width=1,
+            border_color=UI["btn_border"],
+            text_color=UI["fg"],
+            font=font_lbl,
+        )
+
+    def make_opt(parent, var, values, width=165):
+        return ctk.CTkOptionMenu(
+            parent,
+            variable=var,
+            values=values,
+            width=width,
+            height=32,
+            corner_radius=8,
+            fg_color=UI["input"],
+            button_color=UI["btn"],
+            button_hover_color=UI["btn_hover"],
+            dropdown_fg_color=UI["card"],
+            dropdown_hover_color=UI["btn_hover"],
+            dropdown_text_color=UI["fg"],
+            text_color=UI["fg"],
+            font=font_lbl,
+        )
 
     # Card 1: Source & Output
-    c_src = ttk.Frame(frm, style="Card.TFrame", padding=12)
-    c_src.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-    c_src.columnconfigure(1, weight=1)
-    ttk.Label(c_src, text="SOURCE & OUTPUT", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+    c_src = make_card(1, "SOURCE & OUTPUT")
+    ctk.CTkLabel(c_src, text="Source / URL", font=font_lbl, text_color=UI["fg"]).pack(anchor="w", pady=(0, 3))
+    r_src = ctk.CTkFrame(c_src, fg_color="transparent")
+    r_src.pack(fill="x", pady=(0, 10))
+    r_src.columnconfigure(0, weight=1)
+    src_entry = make_entry(r_src, src_var, width=480, placeholder="Paste YouTube URL or browse a local video, GIF, image, or audio...")
+    src_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+    make_sec_btn(r_src, "Browse", browse_src, width=82).grid(row=0, column=1, padx=(0, 6))
+    make_sec_btn(r_src, "Clipboard", paste_from_clipboard, width=88).grid(row=0, column=2)
 
-    ttk.Label(c_src, text="Source / URL:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
-    src_entry = ttk.Entry(c_src, textvariable=src_var, width=48)
-    src_entry.grid(row=1, column=1, sticky="ew", padx=8, pady=3)
-    src_btns = ttk.Frame(c_src, style="Card.TFrame", borderwidth=0, relief="flat")
-    src_btns.grid(row=1, column=2, sticky="e", pady=3)
-    ttk.Button(src_btns, text="Browse...", command=browse_src).pack(side="left", padx=(0, 4))
-    ttk.Button(src_btns, text="Clipboard", command=paste_from_clipboard).pack(side="left")
+    r_out = ctk.CTkFrame(c_src, fg_color="transparent")
+    r_out.pack(fill="x")
+    r_out.columnconfigure(0, weight=1)
+    r_out.columnconfigure(1, weight=2)
 
-    ttk.Label(c_src, text="Menu name:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=3)
-    ttk.Entry(c_src, textvariable=name_var, width=48).grid(row=2, column=1, sticky="ew", padx=8, pady=3)
+    col_name = ctk.CTkFrame(r_out, fg_color="transparent")
+    col_name.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+    ctk.CTkLabel(col_name, text="Menu name", font=font_lbl, text_color=UI["fg"]).pack(anchor="w", pady=(0, 3))
+    make_entry(col_name, name_var, width=210, placeholder="e.g. my_video").pack(fill="x")
 
-    ttk.Label(c_src, text="Output folder:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
-    ttk.Entry(c_src, textvariable=out_var, width=48).grid(row=3, column=1, sticky="ew", padx=8, pady=3)
-    ttk.Button(c_src, text="Folder...", command=browse_out).grid(row=3, column=2, sticky="ew", pady=3)
+    col_out = ctk.CTkFrame(r_out, fg_color="transparent")
+    col_out.grid(row=0, column=1, sticky="ew")
+    ctk.CTkLabel(col_out, text="Output folder", font=font_lbl, text_color=UI["fg"]).pack(anchor="w", pady=(0, 3))
+    r_out_in = ctk.CTkFrame(col_out, fg_color="transparent")
+    r_out_in.pack(fill="x")
+    r_out_in.columnconfigure(0, weight=1)
+    make_entry(r_out_in, out_var, width=320).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+    make_sec_btn(r_out_in, "Folder", browse_out, width=82).grid(row=0, column=1)
 
     # Card 2: Video & Quality
-    c_vid = ttk.Frame(frm, style="Card.TFrame", padding=12)
-    c_vid.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-    ttk.Label(c_vid, text="VIDEO & QUALITY", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+    c_vid = make_card(2, "VIDEO & QUALITY")
 
-    r1 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
-    r1.grid(row=1, column=0, sticky="w", pady=(0, 6))
-    ttk.Label(r1, text="Colors:", style="Card.TLabel").pack(side="left")
-    ttk.Combobox(r1, textvariable=color_var, values=["Vivid +25%", "Original", "Very vivid +50%"], state="readonly", width=15).pack(side="left", padx=(4, 10))
-    ttk.Label(r1, text="Quantization:", style="Card.TLabel").pack(side="left")
-    ttk.Combobox(r1, textvariable=quant_var, values=QUANT_MODES, state="readonly", width=21).pack(side="left", padx=(4, 10))
-    ttk.Label(r1, text="Dithering:", style="Card.TLabel").pack(side="left")
-    ttk.Combobox(r1, textvariable=dither_var, values=DITHER_MODES, state="readonly", width=15).pack(side="left", padx=4)
+    r_opts = ctk.CTkFrame(c_vid, fg_color="transparent")
+    r_opts.pack(fill="x", pady=(0, 10))
+    for i in range(3):
+        r_opts.columnconfigure(i, weight=1)
 
-    r2 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
-    r2.grid(row=2, column=0, sticky="w", pady=(0, 6))
-    ttk.Checkbutton(r2, text="Stretch to fill", variable=stretch_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
-    ttk.Checkbutton(r2, text="Per-frame palette", variable=per_frame_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
-    ttk.Label(r2, text="Monitor (blocks):", style="Card.TLabel").pack(side="left")
-    ttk.Entry(r2, textvariable=blocks_w_var, width=4).pack(side="left", padx=(4, 2))
-    ttk.Label(r2, text="x", style="Card.TLabel").pack(side="left")
-    ttk.Entry(r2, textvariable=blocks_h_var, width=4).pack(side="left", padx=(2, 6))
-    ttk.Label(r2, textvariable=res_info_var, style="Muted.TLabel").pack(side="left")
+    for col_i, (lbl_txt, var, vals, w_opt) in enumerate([
+        ("Colors", color_var, ["Vivid +25%", "Original", "Very vivid +50%"], 180),
+        ("Quantization", quant_var, QUANT_MODES, 220),
+        ("Dithering", dither_var, DITHER_MODES, 185),
+    ]):
+        box = ctk.CTkFrame(r_opts, fg_color="transparent")
+        box.grid(row=0, column=col_i, sticky="ew", padx=(0 if col_i == 0 else 8, 0))
+        ctk.CTkLabel(box, text=lbl_txt, font=font_lbl, text_color=UI["fg"]).pack(anchor="w", pady=(0, 3))
+        make_opt(box, var, vals, width=w_opt).pack(fill="x")
 
-    r3 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
-    r3.grid(row=3, column=0, sticky="w")
-    ttk.Label(r3, text="Trim video  From:", style="Card.TLabel").pack(side="left")
-    ttk.Entry(r3, textvariable=trim_from_var, width=9).pack(side="left", padx=(4, 8))
-    ttk.Label(r3, text="To:", style="Card.TLabel").pack(side="left")
-    ttk.Entry(r3, textvariable=trim_to_var, width=9).pack(side="left", padx=(4, 10))
-    ttk.Label(r3, text="(e.g. 0:30 - 1:45, empty = full)", style="Muted.TLabel").pack(side="left")
+    r_mid = ctk.CTkFrame(c_vid, fg_color="transparent")
+    r_mid.pack(fill="x", pady=(0, 10))
+    r_mid.columnconfigure(0, weight=1)
+    r_mid.columnconfigure(1, weight=1)
 
-    # Card 3: Audio
-    c_aud = ttk.Frame(frm, style="Card.TFrame", padding=12)
-    c_aud.grid(row=3, column=0, sticky="ew", pady=(0, 10))
-    ttk.Label(c_aud, text="AUDIO (.DFPWM)", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
-    ra = ttk.Frame(c_aud, style="Card.TFrame", borderwidth=0, relief="flat")
-    ra.grid(row=1, column=0, sticky="w")
-    ttk.Checkbutton(ra, text="Include audio (.dfpwm)", variable=audio_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
-    ttk.Label(ra, text="Volume:", style="Card.TLabel").pack(side="left")
-    ttk.Combobox(ra, textvariable=gain_var, values=["Auto (loud)", "Original (0 dB)", "+6 dB", "+12 dB", "+18 dB"], state="readonly", width=16).pack(side="left", padx=(4, 12))
-    ttk.Label(ra, text="Denoise:", style="Card.TLabel").pack(side="left")
-    ttk.Combobox(ra, textvariable=denoise_var, values=DENOISE_MODES, state="readonly", width=15).pack(side="left", padx=4)
+    mon_box = ctk.CTkFrame(r_mid, fg_color="transparent")
+    mon_box.grid(row=0, column=0, sticky="w")
+    ctk.CTkLabel(mon_box, text="Monitor (blocks)", font=font_lbl, text_color=UI["fg"]).pack(anchor="w", pady=(0, 3))
+    mon_in = ctk.CTkFrame(mon_box, fg_color="transparent")
+    mon_in.pack(anchor="w")
+    make_entry(mon_in, blocks_w_var, width=52).pack(side="left")
+    ctk.CTkLabel(mon_in, text="×", font=font_lbl, text_color=UI["muted"]).pack(side="left", padx=6)
+    make_entry(mon_in, blocks_h_var, width=52).pack(side="left")
+    ctk.CTkLabel(mon_in, textvariable=res_info_var, font=font_sub, text_color=UI["muted"]).pack(side="left", padx=(8, 0))
+
+    trim_box = ctk.CTkFrame(r_mid, fg_color="transparent")
+    trim_box.grid(row=0, column=1, sticky="e")
+    ctk.CTkLabel(trim_box, text="Trim video (empty = full)", font=font_lbl, text_color=UI["fg"]).pack(anchor="w", pady=(0, 3))
+    trim_in = ctk.CTkFrame(trim_box, fg_color="transparent")
+    trim_in.pack(anchor="w")
+    ctk.CTkLabel(trim_in, text="From:", font=font_lbl, text_color=UI["muted"]).pack(side="left", padx=(0, 5))
+    make_entry(trim_in, trim_from_var, width=82, placeholder="0:00").pack(side="left", padx=(0, 10))
+    ctk.CTkLabel(trim_in, text="To:", font=font_lbl, text_color=UI["muted"]).pack(side="left", padx=(0, 5))
+    make_entry(trim_in, trim_to_var, width=82, placeholder="1:45").pack(side="left")
+
+    r_sw = ctk.CTkFrame(c_vid, fg_color="transparent")
+    r_sw.pack(fill="x")
+    ctk.CTkSwitch(
+        r_sw,
+        text="Stretch to fill",
+        variable=stretch_var,
+        progress_color=UI["accent"],
+        fg_color="#334155",
+        button_color="#F8FAFC",
+        button_hover_color="#E2E8F0",
+        text_color=UI["fg"],
+        font=font_lbl,
+    ).pack(side="left", padx=(0, 28))
+    ctk.CTkSwitch(
+        r_sw,
+        text="Per-frame palette",
+        variable=per_frame_var,
+        progress_color=UI["accent"],
+        fg_color="#334155",
+        button_color="#F8FAFC",
+        button_hover_color="#E2E8F0",
+        text_color=UI["fg"],
+        font=font_lbl,
+    ).pack(side="left")
+
+    # Card 3: Audio (.DFPWM)
+    c_aud = make_card(3, "AUDIO (.DFPWM)", pady=(0, 12))
+    ra = ctk.CTkFrame(c_aud, fg_color="transparent")
+    ra.pack(fill="x")
+    ctk.CTkSwitch(
+        ra,
+        text="Include audio (.dfpwm)",
+        variable=audio_var,
+        progress_color=UI["accent"],
+        fg_color="#334155",
+        button_color="#F8FAFC",
+        button_hover_color="#E2E8F0",
+        text_color=UI["fg"],
+        font=font_lbl,
+    ).pack(side="left", padx=(0, 22))
+    ctk.CTkLabel(ra, text="Volume:", font=font_lbl, text_color=UI["muted"]).pack(side="left", padx=(0, 6))
+    make_opt(ra, gain_var, ["Auto (loud)", "Original (0 dB)", "+6 dB", "+12 dB", "+18 dB"], width=150).pack(side="left", padx=(0, 16))
+    ctk.CTkLabel(ra, text="Denoise:", font=font_lbl, text_color=UI["muted"]).pack(side="left", padx=(0, 6))
+    make_opt(ra, denoise_var, DENOISE_MODES, width=155).pack(side="left")
 
     # Bottom progress + actions
-    pbar = ttk.Progressbar(frm, orient="horizontal", mode="determinate", maximum=100)
-    pbar.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+    pbar = ctk.CTkProgressBar(
+        frm,
+        height=8,
+        corner_radius=4,
+        fg_color="#1E2433",
+        progress_color=UI["accent"],
+    )
+    pbar.set(0.0)
+    pbar.grid(row=4, column=0, sticky="ew", pady=(0, 10))
 
-    act_row = ttk.Frame(frm)
+    act_row = ctk.CTkFrame(frm, fg_color="transparent")
     act_row.grid(row=5, column=0, sticky="ew")
     act_row.columnconfigure(0, weight=1)
-    ttk.Label(act_row, textvariable=status_var).grid(row=0, column=0, sticky="w", padx=(0, 8))
+    ctk.CTkLabel(act_row, textvariable=status_var, font=font_sub, text_color=UI["muted"]).grid(row=0, column=0, sticky="w", padx=(0, 10))
 
-    btn_row = ttk.Frame(act_row)
+    btn_row = ctk.CTkFrame(act_row, fg_color="transparent")
     btn_row.grid(row=0, column=1, sticky="e")
-    btn_cancel = ttk.Button(btn_row, text="Cancel", style="Danger.TButton", state="disabled")
-    btn_cancel.pack(side="left", padx=(0, 6))
-    btn_preview = ttk.Button(btn_row, text="In-Game Preview")
-    btn_preview.pack(side="left", padx=(0, 6))
-    btn_go = ttk.Button(btn_row, text="Convert", style="Primary.TButton")
+    btn_cancel = ctk.CTkButton(
+        btn_row,
+        text="Cancel",
+        width=82,
+        height=36,
+        corner_radius=8,
+        fg_color=UI["danger"],
+        hover_color=UI["danger_hover"],
+        text_color=UI["fg"],
+        font=font_btn,
+        state="disabled",
+    )
+    btn_cancel.pack(side="left", padx=(0, 8))
+    btn_preview = make_sec_btn(btn_row, "In-Game Preview", None, width=130)
+    btn_preview.configure(height=36)
+    btn_preview.pack(side="left", padx=(0, 8))
+    btn_go = ctk.CTkButton(
+        btn_row,
+        text="Convert",
+        width=110,
+        height=36,
+        corner_radius=8,
+        fg_color=UI["accent"],
+        hover_color=UI["accent_hover"],
+        text_color="#FFFFFF",
+        font=font_btn,
+    )
     btn_go.pack(side="left")
 
     def set_progress(val, maximum, text):
-        root.after(0, lambda: (pbar.configure(maximum=maximum, value=val), status_var.set(text)))
+        frac = 0.0 if not maximum or maximum <= 0 else max(0.0, min(1.0, float(val) / float(maximum)))
+        root.after(0, lambda: (pbar.set(frac), status_var.set(text)))
 
     def set_busy(busy: bool):
         st = "disabled" if busy else "normal"
@@ -2424,7 +2743,7 @@ def launch_gui():
         if is_url(raw):
             cancel_event.clear()
             set_busy(True)
-            pbar.configure(value=0)
+            pbar.set(0.0)
 
             def dl_worker():
                 try:
@@ -2434,13 +2753,13 @@ def launch_gui():
                         if not name_var.get().strip():
                             name_var.set(sanitize_name(title))
                         set_busy(False)
-                        pbar.configure(value=0)
+                        pbar.set(0.0)
                         status_var.set("Downloaded for preview.")
                         open_short_preview(root, path, stretch_var.get(), per_frame_var.get(), color_var.get(), mon_w, mon_h, quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
 
                     root.after(0, done)
                 except ConversionCancelled:
-                    root.after(0, lambda: (pbar.configure(value=0), status_var.set("Download cancelled."), set_busy(False)))
+                    root.after(0, lambda: (pbar.set(0.0), status_var.set("Download cancelled."), set_busy(False)))
                 except Exception as exc:
                     err_txt = str(exc)
                     root.after(0, lambda: (status_var.set("Download error."), set_busy(False), messagebox.showerror("Error", err_txt)))
@@ -2455,19 +2774,20 @@ def launch_gui():
         open_short_preview(root, src_path, stretch_var.get(), per_frame_var.get(), color_var.get(), mon_w, mon_h, quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
 
     def show_done_dialog(msg: str, out_file: Path | None):
-        dlg = tk.Toplevel(root)
+        dlg = ctk.CTkToplevel(root, fg_color=UI["bg"])
         dlg.title("Done")
         dlg.resizable(False, False)
         dlg.transient(root)
         dlg.grab_set()
-        style_dark_window(dlg)
+        apply_dark_titlebar(dlg)
+        _apply_window_icon(dlg)
 
-        body = ttk.Frame(dlg, padding=14)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"{msg}\n\nClick [REFRESH] in Minecraft.", justify="left").pack(anchor="w", pady=(0, 12))
+        body = ctk.CTkFrame(dlg, fg_color=UI["card"], border_width=1, border_color=UI["border"], corner_radius=12)
+        body.pack(fill="both", expand=True, padx=14, pady=14)
+        ctk.CTkLabel(body, text=f"{msg}\n\nClick [REFRESH] in Minecraft.", justify="left", font=font_lbl, text_color=UI["fg"]).pack(anchor="w", padx=14, pady=(14, 14))
 
-        btns = ttk.Frame(body)
-        btns.pack(anchor="e")
+        btns = ctk.CTkFrame(body, fg_color="transparent")
+        btns.pack(anchor="e", padx=14, pady=(0, 14))
         if out_file is not None and out_file.is_file():
             def open_full():
                 dlg.destroy()
@@ -2476,8 +2796,8 @@ def launch_gui():
                 else:
                     open_dat_preview(root, out_file)
 
-            ttk.Button(btns, text="Full Preview", command=open_full).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="OK", style="Primary.TButton", command=dlg.destroy).pack(side="left")
+            make_sec_btn(btns, "Full Preview", open_full, width=106).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btns, text="OK", width=76, height=34, corner_radius=8, fg_color=UI["accent"], hover_color=UI["accent_hover"], text_color="#FFFFFF", font=font_btn, command=dlg.destroy).pack(side="left")
 
     def _convert_resolved(src_path: Path, out_path: Path, name: str, start_sec: float | None, end_sec: float | None, mon_w: int, mon_h: int) -> tuple[str, Path | None]:
         ext = src_path.suffix.lower()
@@ -2492,14 +2812,14 @@ def launch_gui():
     def _run_convert_task(task_fn):
         cancel_event.clear()
         set_busy(True)
-        pbar.configure(value=0)
+        pbar.set(0.0)
 
         def worker():
             try:
                 msg, out_file = task_fn()
-                root.after(0, lambda: (status_var.set(msg), set_busy(False), show_done_dialog(msg, out_file)))
+                root.after(0, lambda: (pbar.set(1.0), status_var.set(msg), set_busy(False), show_done_dialog(msg, out_file)))
             except ConversionCancelled:
-                root.after(0, lambda: (pbar.configure(value=0), status_var.set("Conversion cancelled."), set_busy(False)))
+                root.after(0, lambda: (pbar.set(0.0), status_var.set("Conversion cancelled."), set_busy(False)))
             except Exception as exc:
                 err_txt = str(exc)
                 root.after(0, lambda: (status_var.set("Conversion error."), set_busy(False), messagebox.showerror("Error", err_txt)))
@@ -2514,6 +2834,7 @@ def launch_gui():
             return
         raw = src_var.get().strip()
         out_path = Path(out_var.get().strip())
+        persist_output_dir()
         try:
             start_sec = parse_timecode(trim_from_var.get())
             end_sec = parse_timecode(trim_to_var.get())
@@ -2553,6 +2874,11 @@ def launch_gui():
             return "break"
         return None
 
+    def _on_close():
+        persist_output_dir()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", _on_close)
     root.bind("<Control-v>", _on_ctrl_v)
     root.bind("<Control-V>", _on_ctrl_v)
     btn_cancel.configure(command=on_cancel)
