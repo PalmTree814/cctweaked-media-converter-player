@@ -20,6 +20,7 @@ local dfpwm = require("cc.audio.dfpwm")
 local dec = dfpwm.make_decoder()
 local VOLUME = 3.0
 local queue = {}
+local qHead, qTail = 1, 0
 local count = 0
 local gen = 0
 local readyEntry = nil
@@ -27,9 +28,10 @@ local readyEntry = nil
 local function stopAll()
     gen = gen + 1
     queue = {}
+    qHead, qTail = 1, 0
     readyEntry = nil
-    for _, sp in ipairs(speakers) do
-        sp.stop()
+    for i = 1, #speakers do
+        speakers[i].stop()
     end
     dec = dfpwm.make_decoder()
     os.queueEvent("audio_stop")
@@ -50,23 +52,22 @@ local function recvLoop()
             elseif msg.cmd == "prep" and type(msg.data) == "string" then
                 stopAll()
                 count = 1
-                readyEntry = { buf = dec(msg.data), vol = tonumber(msg.vol) or VOLUME, gen = gen }
+                VOLUME = tonumber(msg.vol) or VOLUME
+                readyEntry = { buf = dec(msg.data), gen = gen }
             elseif msg.cmd == "go" then
                 if readyEntry and readyEntry.gen == gen then
                     local e = readyEntry
                     readyEntry = nil
-                    for _, sp in ipairs(speakers) do
-                        sp.playAudio(e.buf, e.vol)
+                    for i = 1, #speakers do
+                        speakers[i].playAudio(e.buf, VOLUME)
                     end
                 end
             elseif msg.cmd == "vol" and tonumber(msg.vol) then
                 VOLUME = tonumber(msg.vol)
-                if readyEntry then readyEntry.vol = VOLUME end
-                for _, e in ipairs(queue) do e.vol = VOLUME end
             elseif msg.cmd == "chunk" and type(msg.data) == "string" then
                 count = count + 1
-                local buf = dec(msg.data)
-                table.insert(queue, { buf = buf, vol = tonumber(msg.vol) or VOLUME, gen = gen })
+                qTail = qTail + 1
+                queue[qTail] = { data = msg.data, gen = gen }
                 if count == 1 or count % 10 == 0 then
                     print("Received chunk #" .. count .. " (" .. #msg.data .. " B)")
                 end
@@ -76,28 +77,45 @@ local function recvLoop()
     end
 end
 
-local function playLoop()
+local function waitSpeakerOrStop(myGen)
     while true do
-        if #queue > 0 then
+        local ev = os.pullEvent()
+        if ev == "audio_stop" or myGen ~= gen then return false end
+        if ev == "speaker_audio_empty" then return true end
+    end
+end
+
+local function playLoop()
+    local singleSpeaker = (#speakers == 1) and speakers[1] or nil
+    while true do
+        if qHead <= qTail then
             local myGen = gen
-            local entry = table.remove(queue, 1)
-            if entry.gen == gen then
-                local buf = entry.buf
-                local pending = {}
-                for i, sp in ipairs(speakers) do pending[i] = sp end
-                while #pending > 0 and myGen == gen do
-                    local nextPending = {}
-                    for _, sp in ipairs(pending) do
-                        if not sp.playAudio(buf, VOLUME) then
-                            table.insert(nextPending, sp)
-                        end
+            local entry = queue[qHead]
+            queue[qHead] = nil
+            qHead = qHead + 1
+            if qHead > qTail then
+                qHead, qTail = 1, 0
+            end
+
+            if entry and entry.gen == gen then
+                local buf = dec(entry.data)
+                if singleSpeaker then
+                    while myGen == gen and not singleSpeaker.playAudio(buf, VOLUME) do
+                        if not waitSpeakerOrStop(myGen) then break end
                     end
-                    pending = nextPending
-                    if #pending > 0 and myGen == gen then
-                        while true do
-                            local ev = os.pullEvent()
-                            if ev == "audio_stop" or myGen ~= gen then break end
-                            if ev == "speaker_audio_empty" then break end
+                else
+                    local pending = {}
+                    for i = 1, #speakers do pending[i] = speakers[i] end
+                    while #pending > 0 and myGen == gen do
+                        local nextPending = {}
+                        for i = 1, #pending do
+                            if not pending[i].playAudio(buf, VOLUME) then
+                                nextPending[#nextPending + 1] = pending[i]
+                            end
+                        end
+                        pending = nextPending
+                        if #pending > 0 and myGen == gen then
+                            if not waitSpeakerOrStop(myGen) then break end
                         end
                     end
                 end
