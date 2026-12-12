@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#161b26"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="50%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="ambiTop" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="35%" stop-color="#3b82f6"/>
+      <stop offset="70%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#ec4899"/>
+    </linearGradient>
+    <linearGradient id="ambiLeft" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="50%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="ambiRight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ec4899"/>
+      <stop offset="50%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#eab308"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="12" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="24" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="360" rx="18" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1198" height="358" rx="17" fill="none" stroke="#2d3544" stroke-width="2"/>
+
+  <g stroke="#1f2937" stroke-width="1" opacity="0.45">
+    <line x1="0" y1="60" x2="1200" y2="60"/>
+    <line x1="0" y1="120" x2="1200" y2="120"/>
+    <line x1="0" y1="180" x2="1200" y2="180"/>
+    <line x1="0" y1="240" x2="1200" y2="240"/>
+    <line x1="0" y1="300" x2="1200" y2="300"/>
+    <line x1="120" y1="0" x2="120" y2="360"/>
+    <line x1="240" y1="0" x2="240" y2="360"/>
+    <line x1="360" y1="0" x2="360" y2="360"/>
+    <line x1="480" y1="0" x2="480" y2="360"/>
+    <line x1="600" y1="0" x2="600" y2="360"/>
+    <line x1="720" y1="0" x2="720" y2="360"/>
+    <line x1="840" y1="0" x2="840" y2="360"/>
+    <line x1="960" y1="0" x2="960" y2="360"/>
+    <line x1="1080" y1="0" x2="1080" y2="360"/>
+  </g>
+
+  <ellipse cx="955" cy="180" rx="185" ry="125" fill="url(#ambiTop)" opacity="0.16" filter="url(#softGlow)"/>
+
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+    <rect x="64" y="56" width="212" height="28" rx="14" fill="#1e293b" stroke="#3b82f6" stroke-opacity="0.5"/>
+    <circle cx="82" cy="70" r="4.5" fill="#22c55e"/>
+    <text x="95" y="74.5" fill="#93c5fd" font-size="12.5" font-weight="600" letter-spacing="0.6">MINECRAFT · CC:TWEAKED</text>
+
+    <text x="64" y="142" fill="#f8fafc" font-size="48" font-weight="800" letter-spacing="-0.8">CC Media Converter</text>
+    <text x="64" y="182" fill="url(#accentGrad)" font-size="28" font-weight="700">&amp; In-Game Lua Player</text>
+
+    <text x="64" y="222" fill="#94a3b8" font-size="16.5">
+      Convert videos, GIFs, images, audio &amp; URLs into 328×243 teletext graphics
+    </text>
+    <text x="64" y="246" fill="#94a3b8" font-size="16.5">
+      and 48 kHz DFPWM audio — with live preview &amp; Ambilight LED strips.
+    </text>
+
+    <g transform="translate(64, 274)" font-family="Consolas, 'Cascadia Code', monospace" font-size="13" font-weight="700">
+      <rect x="0" y="0" width="84" height="32" rx="8" fill="#172554" stroke="#3b82f6"/>
+      <text x="42" y="21" fill="#93c5fd" text-anchor="middle">.bin</text>
+
+      <rect x="96" y="0" width="96" height="32" rx="8" fill="#14532d" stroke="#22c55e"/>
+      <text x="144" y="21" fill="#86efac" text-anchor="middle">.dfpwm</text>
+
+      <rect x="204" y="0" width="84" height="32" rx="8" fill="#3b0764" stroke="#a855f7"/>
+      <text x="246" y="21" fill="#d8b4fe" text-anchor="middle">.dat</text>
+
+      <rect x="300" y="0" width="132" height="32" rx="8" fill="#422006" stroke="#f59e0b"/>
+      <text x="366" y="21" fill="#fde68a" text-anchor="middle">startup.lua</text>
+    </g>
+  </g>
+
+  <g transform="translate(765, 58)">
+    <rect x="22" y="-12" width="326" height="10" rx="5" fill="url(#ambiTop)" filter="url(#glow)"/>
+    <rect x="-12" y="14" width="10" height="212" rx="5" fill="url(#ambiLeft)" filter="url(#glow)"/>
+    <rect x="372" y="14" width="10" height="212" rx="5" fill="url(#ambiRight)" filter="url(#glow)"/>
+
+    <rect x="4" y="4" width="362" height="232" rx="12" fill="#27272a" stroke="#eab308" stroke-width="3"/>
+    <rect x="14" y="14" width="342" height="212" rx="6" fill="#090d16"/>
+
+    <g transform="translate(22, 22)">
+      <rect x="0" y="0" width="326" height="36" fill="#1e1b4b"/>
+      <rect x="0" y="36" width="326" height="32" fill="#312e81"/>
+      <rect x="0" y="68" width="326" height="28" fill="#6d28d9"/>
+      <rect x="0" y="96" width="326" height="24" fill="#db2777"/>
+      <rect x="0" y="120" width="326" height="22" fill="#f97316"/>
+      <rect x="132" y="60" width="62" height="62" rx="4" fill="#fde047"/>
+      <rect x="140" y="52" width="46" height="78" fill="#fde047"/>
+      <rect x="124" y="68" width="78" height="46" fill="#fde047"/>
+      <polygon points="0,156 58,92 126,156" fill="#0f172a"/>
+      <polygon points="82,156 164,82 246,156" fill="#1e293b"/>
+      <polygon points="200,156 272,96 326,144 326,156" fill="#0f172a"/>
+      <rect x="0" y="156" width="326" height="20" fill="#020617"/>
+      <rect x="10" y="10" width="128" height="22" rx="4" fill="#000000" fill-opacity="0.65"/>
+      <circle cx="22" cy="21" r="4" fill="#22c55e"/>
+      <text x="32" y="25" fill="#f8fafc" font-family="Consolas, monospace" font-size="11" font-weight="700">20 FPS · 16-COL</text>
+
+      <g transform="translate(0, 180)">
+        <rect x="0" y="0" width="20.4" height="14" fill="#020617"/>
+        <rect x="20.4" y="0" width="20.4" height="14" fill="#0f172a"/>
+        <rect x="40.8" y="0" width="20.4" height="14" fill="#1e1b4b"/>
+        <rect x="61.2" y="0" width="20.4" height="14" fill="#312e81"/>
+        <rect x="81.6" y="0" width="20.4" height="14" fill="#3b82f6"/>
+        <rect x="102.0" y="0" width="20.4" height="14" fill="#06b6d4"/>
+        <rect x="122.4" y="0" width="20.4" height="14" fill="#22c55e"/>
+        <rect x="142.8" y="0" width="20.4" height="14" fill="#6d28d9"/>
+        <rect x="163.2" y="0" width="20.4" height="14" fill="#a855f7"/>
+        <rect x="183.6" y="0" width="20.4" height="14" fill="#db2777"/>
+        <rect x="204.0" y="0" width="20.4" height="14" fill="#ef4444"/>
+        <rect x="224.4" y="0" width="20.4" height="14" fill="#f97316"/>
+        <rect x="244.8" y="0" width="20.4" height="14" fill="#f59e0b"/>
+        <rect x="265.2" y="0" width="20.4" height="14" fill="#fde047"/>
+        <rect x="285.6" y="0" width="20.4" height="14" fill="#cbd5e1"/>
+        <rect x="306.0" y="0" width="20.0" height="14" fill="#f8fafc"/>
+      </g>
+    </g>
+  </g>
+</svg>
