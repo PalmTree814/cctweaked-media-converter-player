@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build artifacts & compiled binaries
+build/
+dist/
+*.o
+*.obj
+*.exe
+*.spec.bak
+
+# Converted media output
+output/
+*.bin
+*.dat
+*.dfpwm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
