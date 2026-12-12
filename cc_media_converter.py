@@ -52,6 +52,56 @@ def sanitize_name(stem: str) -> str:
     return cleaned or "media"
 
 
+def blocks_to_chars(blocks_w: int, blocks_h: int) -> tuple[int, int]:
+    """Convert CC:Tweaked monitor size in blocks to character dimensions at textScale=0.5."""
+    bw = max(1, int(blocks_w))
+    bh = max(1, int(blocks_h))
+    w = max(1, int((bw * 64 - 20) // 3))
+    h = max(1, round((bh * 64 - 20) / 4.5))
+    return w, h
+
+
+def _bin_header_size(w: int, h: int) -> int:
+    return 9 if (w > 255 or h > 255) else 6
+
+
+def _pack_bin_header(w: int, h: int, fps: int, per_frame_palette: bool, num_frames: int) -> bytes:
+    fps_flag = (fps | 128) if per_frame_palette else fps
+    n_bytes = bytes([(num_frames >> 16) & 255, (num_frames >> 8) & 255, num_frames & 255])
+    if w > 255 or h > 255:
+        return bytes([0, (w >> 8) & 255, w & 255, (h >> 8) & 255, h & 255, fps_flag]) + n_bytes
+    return bytes([w, h, fps_flag]) + n_bytes
+
+
+def _read_bin_header(fh) -> tuple[int, int, int, bool, int, int] | None:
+    """Return (w, h, fps, per_frame, num_frames, header_len) or None if invalid."""
+    b0 = fh.read(1)
+    if not b0:
+        return None
+    if b0[0] == 0:
+        rest = fh.read(8)
+        if len(rest) < 8:
+            return None
+        w = (rest[0] << 8) | rest[1]
+        h = (rest[2] << 8) | rest[3]
+        fps_flag, b3, b4, b5 = rest[4], rest[5], rest[6], rest[7]
+        header_len = 9
+    else:
+        rest = fh.read(5)
+        if len(rest) < 5:
+            return None
+        w = b0[0]
+        h = rest[0]
+        fps_flag, b3, b4, b5 = rest[1], rest[2], rest[3], rest[4]
+        header_len = 6
+    n = (b3 << 16) | (b4 << 8) | b5
+    per_frame = (fps_flag & 128) != 0
+    fps = max(1, fps_flag & 127)
+    if w <= 0 or h <= 0:
+        return None
+    return w, h, fps, per_frame, n, header_len
+
+
 _URL_CACHE_DIR: Path | None = None
 _URL_CACHE: dict[str, tuple[Path, str]] = {}
 
@@ -542,6 +592,7 @@ def _stream_encode_frames(
     err_label: str = "ffmpeg decode",
     cancel_event: threading.Event | None = None,
     est_frames_override: int | None = None,
+    header_size: int = 6,
 ) -> int:
     proc = subprocess.Popen(
         ffmpeg_cmd,
@@ -586,7 +637,7 @@ def _stream_encode_frames(
 
     try:
         with video_out.open("wb") as wf, ThreadPoolExecutor(max_workers=workers) as ex:
-            wf.write(b"\x00" * 6)
+            wf.write(b"\x00" * header_size)
             if extra_header:
                 wf.write(extra_header)
             assert proc.stdout is not None
@@ -639,10 +690,11 @@ def _video_vf_chain(fps_arg: str, pw: int, ph: int, stretch: bool, color_mode: s
     return f"{fps_arg},scale={pw}:{ph}:flags=lanczos:force_original_aspect_ratio=decrease{sharp}{color_f},format=rgb24,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:black"
 
 
-def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stretch: bool, on_progress, gain_mode: str = "Auto (loud)", denoise: str | bool = "Strong (clean)", per_frame_palette: bool = True, color_mode: str = "Vivid +25%", quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", start_sec: float | None = None, end_sec: float | None = None, cancel_event: threading.Event | None = None):
+def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stretch: bool, on_progress, gain_mode: str = "Auto (loud)", denoise: str | bool = "Strong (clean)", per_frame_palette: bool = True, color_mode: str = "Vivid +25%", quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", start_sec: float | None = None, end_sec: float | None = None, cancel_event: threading.Event | None = None, w: int = 164, h: int = 81):
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     out_dir.mkdir(parents=True, exist_ok=True)
-    w, h, fps = 164, 81, 20
+    fps = 20
+    hdr_size = _bin_header_size(w, h)
     pw, ph = w * 2, h * 3
     frame_px = pw * ph
     pre_ss, post_t, trim_dur = _trim_args(start_sec, end_sec)
@@ -672,7 +724,7 @@ def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stre
                 frame_px * 3,
                 _enc_buf,
                 video_out,
-                lambda cnt: bytes([w, h, fps | 128, (cnt >> 16) & 255, (cnt >> 8) & 255, cnt & 255]),
+                lambda cnt: _pack_bin_header(w, h, fps, True, cnt),
                 b"",
                 fps,
                 workers,
@@ -681,6 +733,7 @@ def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stre
                 err_label="ffmpeg decode",
                 cancel_event=cancel_event,
                 est_frames_override=est_override,
+                header_size=hdr_size,
             )
         else:
             with tempfile.TemporaryDirectory() as tmp:
@@ -719,7 +772,7 @@ def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stre
                     frame_px + 1024,
                     _enc_buf,
                     video_out,
-                    lambda cnt: bytes([w, h, fps, (cnt >> 16) & 255, (cnt >> 8) & 255, cnt & 255]),
+                    lambda cnt: _pack_bin_header(w, h, fps, False, cnt),
                     bytes(raw_pal),
                     fps,
                     workers,
@@ -728,6 +781,7 @@ def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stre
                     err_label="ffmpeg paletteuse",
                     cancel_event=cancel_event,
                     est_frames_override=est_override,
+                    header_size=hdr_size,
                 )
 
         if audio_proc is not None:
@@ -753,9 +807,8 @@ def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stre
     return f"Done: {name}.bin{audio_msg} ({n} frames @ {fps} FPS)"
 
 
-def convert_gif(src: Path, out_dir: Path, name: str, stretch: bool, on_progress, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%", cancel_event: threading.Event | None = None):
+def convert_gif(src: Path, out_dir: Path, name: str, stretch: bool, on_progress, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%", cancel_event: threading.Event | None = None, w: int = 164, h: int = 81):
     out_dir.mkdir(parents=True, exist_ok=True)
-    w, h = 164, 81
     pw, ph = w * 2, h * 3
 
     on_progress(10, 100, "Loading GIF...")
@@ -895,9 +948,11 @@ def _render_short_video_preview(
     color_mode: str,
     quant_mode: str = "Best (K-means)",
     dither_mode: str = "Bayer (sharp)",
+    w: int = 164,
+    h: int = 81,
 ) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    w, h, fps = 164, 81, 20
+    fps = 20
     pw, ph = w * 2, h * 3
     frame_px = pw * ph
     max_frames = max(1, int(duration_sec * fps))
@@ -1037,8 +1092,7 @@ def _render_image_preview(src: Path, w: int, h: int, stretch: bool, quant_mode: 
     return decode_teletext_to_rgb(fb, pal_u8, w, h), pal_u8
 
 
-def _render_gif_preview(src: Path, stretch: bool, max_frames: int = 100, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%") -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
-    w, h = 164, 81
+def _render_gif_preview(src: Path, stretch: bool, max_frames: int = 100, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%", w: int = 164, h: int = 81) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
     pw, ph = w * 2, h * 3
     frames: list[Image.Image] = []
     with Image.open(src) as im:
@@ -1117,6 +1171,16 @@ def run_self_test():
     pal_arr3 = np.array(pal16, dtype=np.int32).reshape(16, 3)
     enc3 = encode_frame_np(cell3, make_dist_lut(pal_arr3), 1, 1, ascii_mode=False)
     assert len(enc3) == 3
+    assert blocks_to_chars(8, 6) == (164, 81)
+    assert blocks_to_chars(16, 12) == (334, 166)
+    assert blocks_to_chars(4, 3) == (78, 38)
+    import io
+    h1 = _pack_bin_header(164, 81, 20, True, 1234)
+    assert len(h1) == 6
+    assert _read_bin_header(io.BytesIO(h1)) == (164, 81, 20, True, 1234, 6)
+    h2 = _pack_bin_header(334, 166, 20, False, 56789)
+    assert len(h2) == 9
+    assert _read_bin_header(io.BytesIO(h2)) == (334, 166, 20, False, 56789, 9)
     import yt_dlp
     assert hasattr(yt_dlp, "YoutubeDL")
     print("SELF-TEST OK")
@@ -1371,10 +1435,23 @@ def _fmt_mmss(sec: float) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
+def _preview_display_size(pw: int, ph: int) -> tuple[int, int]:
+    max_w, max_h = 800, 520
+    if pw <= 360 and ph <= 260:
+        dw, dh = pw * 2, ph * 2
+    else:
+        dw, dh = pw, ph
+    if dw > max_w or dh > max_h:
+        scale = min(max_w / dw, max_h / dh)
+        dw, dh = max(1, int(dw * scale)), max(1, int(dh * scale))
+    return dw, dh
+
+
 def _rgb_to_photo(rgb: np.ndarray) -> ImageTk.PhotoImage:
     im = Image.fromarray(rgb, mode="RGB")
-    if im.width <= 360:
-        im = im.resize((im.width * 2, im.height * 2), Image.Resampling.NEAREST)
+    dw, dh = _preview_display_size(im.width, im.height)
+    if (dw, dh) != (im.width, im.height):
+        im = im.resize((dw, dh), Image.Resampling.NEAREST)
     return ImageTk.PhotoImage(im)
 
 
@@ -1392,22 +1469,19 @@ def _update_palette_canvas(canvas: tk.Canvas, rect_ids: list[int], pal_rgb: np.n
 
 def open_bin_preview(parent: tk.Tk, bin_path: Path, audio_path: Path | None = None):
     fh = bin_path.open("rb")
-    hdr = fh.read(6)
-    if len(hdr) < 6:
+    parsed = _read_bin_header(fh)
+    if parsed is None:
         fh.close()
         messagebox.showerror("Error", "Invalid .bin file.")
         return
-    w, h, fps_flag, b3, b4, b5 = hdr
-    n = (b3 << 16) | (b4 << 8) | b5
-    per_frame = (fps_flag & 128) != 0
-    fps = max(1, fps_flag & 127)
+    w, h, fps, per_frame, n, header_len = parsed
     if n <= 0:
         fh.close()
         messagebox.showerror("Error", "Video contains no frames.")
         return
 
     global_pal = np.frombuffer(fh.read(48), dtype=np.uint8).reshape(16, 3) if not per_frame else None
-    data_offset = 6 if per_frame else 54
+    data_offset = header_len if per_frame else (header_len + 48)
     frame_len = (48 + w * h * 3) if per_frame else (w * h * 3)
 
     if audio_path is None:
@@ -1420,7 +1494,7 @@ def open_bin_preview(parent: tk.Tk, bin_path: Path, audio_path: Path | None = No
     win.resizable(False, False)
     style_dark_window(win)
 
-    disp_w = w * 4 if w * 2 <= 360 else w * 2
+    disp_w, _ = _preview_display_size(w * 2, h * 3)
     img_lbl = tk.Label(win, bg="black")
     img_lbl.pack(padx=8, pady=(8, 4))
 
@@ -1804,7 +1878,7 @@ def open_dat_preview(parent: tk.Tk, dat_path: Path):
     win.resizable(False, False)
     style_dark_window(win)
 
-    disp_w = w * 4 if w * 2 <= 360 else w * 2
+    disp_w, _ = _preview_display_size(w * 2, h * 3)
     img_lbl = tk.Label(win, bg="black")
     img_lbl.pack(padx=8, pady=(8, 4))
 
@@ -1845,7 +1919,8 @@ def open_short_preview(
     stretch: bool,
     per_frame: bool,
     color_mode: str,
-    size_str: str,
+    w: int,
+    h: int,
     quant_mode: str = "Best (K-means)",
     dither_mode: str = "Bayer (sharp)",
     with_audio: bool = True,
@@ -1881,13 +1956,12 @@ def open_short_preview(
         return
 
     if ext in IMAGE_EXTS:
-        w, h = (334, 166) if size_str.startswith("16x12") else (164, 81)
         rgb, pal = _render_image_preview(src_path, w, h, stretch, quant_mode, dither_mode, color_mode)
         win = tk.Toplevel(parent)
         win.title(f"In-Game Preview: {src_path.name}")
         win.resizable(False, False)
         style_dark_window(win)
-        disp_w = w * 4 if w * 2 <= 360 else w * 2
+        disp_w, _ = _preview_display_size(w * 2, h * 3)
         photo = _rgb_to_photo(rgb)
         lbl = tk.Label(win, image=photo, bg="black")
         lbl.image = photo
@@ -1905,8 +1979,8 @@ def open_short_preview(
     win.resizable(False, False)
     style_dark_window(win)
 
-    disp_w = 656
-    img_lbl = tk.Label(win, text="Loading preview...", fg="white", bg="black", width=92, height=28)
+    disp_w, _ = _preview_display_size(w * 2, h * 3)
+    img_lbl = tk.Label(win, text="Loading preview...", fg="white", bg="black", width=max(40, disp_w // 7), height=24)
     img_lbl.pack(padx=8, pady=(8, 4))
 
     pal_canvas = tk.Canvas(win, width=disp_w, height=18, highlightthickness=0, bg="black")
@@ -2037,18 +2111,18 @@ def open_short_preview(
             pcm: bytes | None = None
             try:
                 if is_gif:
-                    rendered, fps = _render_gif_preview(src_path, stretch, quant_mode=quant_mode, dither_mode=dither_mode, color_mode=color_mode)
+                    rendered, fps = _render_gif_preview(src_path, stretch, quant_mode=quant_mode, dither_mode=dither_mode, color_mode=color_mode, w=w, h=h)
                 else:
                     if state["dur"] <= 0.0:
                         state["dur"] = _probe_video_duration(imageio_ffmpeg.get_ffmpeg_exe(), src_path)
                     if with_audio:
                         with ThreadPoolExecutor(max_workers=2) as ex:
-                            f_vid = ex.submit(_render_short_video_preview, src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode)
+                            f_vid = ex.submit(_render_short_video_preview, src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode, w, h)
                             f_aud = ex.submit(_render_short_audio_preview, src_path, start_sec, 5.0, gain_mode, denoise)
                             rendered, fps = f_vid.result()
                             pcm = f_aud.result()
                     else:
-                        rendered, fps = _render_short_video_preview(src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode)
+                        rendered, fps = _render_short_video_preview(src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode, w, h)
             except Exception as exc:
                 err_txt = str(exc)
                 parent.after(0, lambda: win.winfo_exists() and info_var.set(f"Error: {err_txt[:60]}"))
@@ -2118,7 +2192,30 @@ def launch_gui():
     out_var = tk.StringVar(value=DEFAULT_OUT_DIR)
     audio_var = tk.BooleanVar(value=True)
     stretch_var = tk.BooleanVar(value=True)
-    size_var = tk.StringVar(value="16x12 (334x166)")
+    blocks_w_var = tk.StringVar(value="8")
+    blocks_h_var = tk.StringVar(value="6")
+    res_info_var = tk.StringVar()
+
+    def get_monitor_chars() -> tuple[int, int]:
+        try:
+            bw = int(blocks_w_var.get().strip())
+            bh = int(blocks_h_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("Monitor width and height must be whole numbers (in blocks).") from exc
+        if bw < 1 or bh < 1 or bw > 32 or bh > 32:
+            raise ValueError("Monitor size must be between 1 and 32 blocks.")
+        return blocks_to_chars(bw, bh)
+
+    def update_res_label(*_):
+        try:
+            w, h = get_monitor_chars()
+            res_info_var.set(f"-> {w}x{h} chars ({w * 2}x{h * 3} px)")
+        except ValueError:
+            res_info_var.set("-> invalid size (1-32 blocks)")
+
+    blocks_w_var.trace_add("write", update_res_label)
+    blocks_h_var.trace_add("write", update_res_label)
+    update_res_label()
     gain_var = tk.StringVar(value="Auto (loud)")
     denoise_var = tk.StringVar(value=DENOISE_MODES[0])
     per_frame_var = tk.BooleanVar(value=True)
@@ -2198,7 +2295,7 @@ def launch_gui():
     title_box = ttk.Frame(hdr)
     title_box.grid(row=0, column=0, sticky="w")
     ttk.Label(title_box, text="CC Media Converter", style="Title.TLabel").pack(anchor="w")
-    ttk.Label(title_box, text="CC:Tweaked  •  328x243 Teletext + DFPWM  •  YouTube / File / Clipboard", style="Subtitle.TLabel").pack(anchor="w")
+    ttk.Label(title_box, text="CC:Tweaked  •  Custom Monitor Teletext + DFPWM  •  YouTube / File / Clipboard", style="Subtitle.TLabel").pack(anchor="w")
 
     preset_box = ttk.Frame(hdr)
     preset_box.grid(row=0, column=1, sticky="e")
@@ -2245,8 +2342,11 @@ def launch_gui():
     r2.grid(row=2, column=0, sticky="w", pady=(0, 6))
     ttk.Checkbutton(r2, text="Stretch to fill", variable=stretch_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
     ttk.Checkbutton(r2, text="Per-frame palette", variable=per_frame_var, style="Card.TCheckbutton").pack(side="left", padx=(0, 14))
-    ttk.Label(r2, text="Image size:", style="Card.TLabel").pack(side="left")
-    ttk.Combobox(r2, textvariable=size_var, values=["16x12 (334x166)", "8x6 (164x81)"], state="readonly", width=16).pack(side="left", padx=4)
+    ttk.Label(r2, text="Monitor (blocks):", style="Card.TLabel").pack(side="left")
+    ttk.Entry(r2, textvariable=blocks_w_var, width=4).pack(side="left", padx=(4, 2))
+    ttk.Label(r2, text="x", style="Card.TLabel").pack(side="left")
+    ttk.Entry(r2, textvariable=blocks_h_var, width=4).pack(side="left", padx=(2, 6))
+    ttk.Label(r2, textvariable=res_info_var, style="Muted.TLabel").pack(side="left")
 
     r3 = ttk.Frame(c_vid, style="Card.TFrame", borderwidth=0, relief="flat")
     r3.grid(row=3, column=0, sticky="w")
@@ -2301,6 +2401,11 @@ def launch_gui():
         status_var.set("Cancelling...")
 
     def on_preview():
+        try:
+            mon_w, mon_h = get_monitor_chars()
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return
         raw = src_var.get().strip()
         if is_url(raw):
             cancel_event.clear()
@@ -2317,7 +2422,7 @@ def launch_gui():
                         set_busy(False)
                         pbar.configure(value=0)
                         status_var.set("Downloaded for preview.")
-                        open_short_preview(root, path, stretch_var.get(), per_frame_var.get(), color_var.get(), size_var.get(), quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
+                        open_short_preview(root, path, stretch_var.get(), per_frame_var.get(), color_var.get(), mon_w, mon_h, quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
 
                     root.after(0, done)
                 except ConversionCancelled:
@@ -2333,7 +2438,7 @@ def launch_gui():
         if not src_path.is_file():
             messagebox.showerror("Error", "Select a valid source file or enter a URL.")
             return
-        open_short_preview(root, src_path, stretch_var.get(), per_frame_var.get(), color_var.get(), size_var.get(), quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
+        open_short_preview(root, src_path, stretch_var.get(), per_frame_var.get(), color_var.get(), mon_w, mon_h, quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
 
     def show_done_dialog(msg: str, out_file: Path | None):
         dlg = tk.Toplevel(root)
@@ -2360,16 +2465,15 @@ def launch_gui():
             ttk.Button(btns, text="Full Preview", command=open_full).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="OK", style="Primary.TButton", command=dlg.destroy).pack(side="left")
 
-    def _convert_resolved(src_path: Path, out_path: Path, name: str, start_sec: float | None, end_sec: float | None) -> tuple[str, Path | None]:
+    def _convert_resolved(src_path: Path, out_path: Path, name: str, start_sec: float | None, end_sec: float | None, mon_w: int, mon_h: int) -> tuple[str, Path | None]:
         ext = src_path.suffix.lower()
         if ext == ".gif":
-            return convert_gif(src_path, out_path, name, stretch_var.get(), set_progress, quant_var.get(), dither_var.get(), color_var.get(), cancel_event), out_path / f"{name}.dat"
+            return convert_gif(src_path, out_path, name, stretch_var.get(), set_progress, quant_var.get(), dither_var.get(), color_var.get(), cancel_event, w=mon_w, h=mon_h), out_path / f"{name}.dat"
         if ext in IMAGE_EXTS:
-            w, h = (334, 166) if size_var.get().startswith("16x12") else (164, 81)
-            return convert_image(src_path, out_path, name, w, h, stretch_var.get(), set_progress, quant_var.get(), dither_var.get(), color_var.get()), out_path / f"{name}.dat"
+            return convert_image(src_path, out_path, name, mon_w, mon_h, stretch_var.get(), set_progress, quant_var.get(), dither_var.get(), color_var.get()), out_path / f"{name}.dat"
         if ext in AUDIO_EXTS:
             return convert_audio(src_path, out_path, name, set_progress, gain_var.get(), denoise_var.get(), start_sec, end_sec, cancel_event), None
-        return convert_video(src_path, out_path, name, audio_var.get(), stretch_var.get(), set_progress, gain_var.get(), denoise_var.get(), per_frame_var.get(), color_var.get(), quant_var.get(), dither_var.get(), start_sec, end_sec, cancel_event), out_path / f"{name}.bin"
+        return convert_video(src_path, out_path, name, audio_var.get(), stretch_var.get(), set_progress, gain_var.get(), denoise_var.get(), per_frame_var.get(), color_var.get(), quant_var.get(), dither_var.get(), start_sec, end_sec, cancel_event, w=mon_w, h=mon_h), out_path / f"{name}.bin"
 
     def _run_convert_task(task_fn):
         cancel_event.clear()
@@ -2389,6 +2493,11 @@ def launch_gui():
         threading.Thread(target=worker, daemon=True).start()
 
     def on_convert():
+        try:
+            mon_w, mon_h = get_monitor_chars()
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return
         raw = src_var.get().strip()
         out_path = Path(out_var.get().strip())
         try:
@@ -2407,7 +2516,7 @@ def launch_gui():
                 src_path, title = download_url_media(raw, set_progress, cancel_event)
                 name = sanitize_name(custom_name or title)
                 root.after(0, lambda n=name: name_var.set(n))
-                return _convert_resolved(src_path, out_path, name, start_sec, end_sec)
+                return _convert_resolved(src_path, out_path, name, start_sec, end_sec, mon_w, mon_h)
 
             _run_convert_task(url_task)
             return
@@ -2423,7 +2532,7 @@ def launch_gui():
             messagebox.showinfo("Info", "File is already in CC format. Click 'In-Game Preview' to play it.")
             return
 
-        _run_convert_task(lambda: _convert_resolved(src_path, out_path, name, start_sec, end_sec))
+        _run_convert_task(lambda: _convert_resolved(src_path, out_path, name, start_sec, end_sec, mon_w, mon_h))
 
     def _on_ctrl_v(_evt):
         if paste_from_clipboard(require_media=True):
