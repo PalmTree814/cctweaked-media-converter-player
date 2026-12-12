@@ -64,7 +64,7 @@ jobs:
           Built automatically via GitHub Actions on ``windows-latest`` directly from this repository's source code.
 
           ### Included Downloads
-          - **``CCMediaConverter.exe``** — Standalone Windows desktop converter (includes bundled FFmpeg, Pillow, NumPy, and yt-dlp).
+          - **``CCMediaConverter.exe``** — Standalone Windows desktop converter (includes bundled FFmpeg, CustomTkinter, Pillow, NumPy, and yt-dlp).
           - **``startup.lua``** — In-game Lua media player for CC:Tweaked Advanced Computers (touchscreen UI, terminal commands, optional 3-strip Ambilight / Rainbow LEDs).
           - **``speaker_startup.lua``** — Optional wireless audio receiver script for remote CC:Tweaked Speaker Computers (channel 4242).
           - **``THIRD_PARTY_NOTICES.md``** — License & legal notices for bundled third-party components.
