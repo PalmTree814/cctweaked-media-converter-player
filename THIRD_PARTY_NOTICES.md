@@ -4,7 +4,7 @@ This project is licensed under the MIT License (see `LICENSE`), and relies on th
 
 ## Third-Party Dependencies
 
-- **FFmpeg** (bundled via `imageio-ffmpeg`): The Windows x64 binary bundled by `imageio-ffmpeg` comes from the **GyanD/codexffmpeg** (`gyan.dev`) essentials build and is licensed under the **GNU General Public License v3.0 (GPL v3)**. `CCMediaConverter.exe` invokes FFmpeg strictly as a separate subprocess, so this project's own source code remains under the MIT License.
+- **FFmpeg** (not bundled; downloaded on demand or used from system `PATH`): On Windows, if `ffmpeg` is not already in `PATH`, `CCMediaConverter.exe` downloads the official **GyanD/codexffmpeg** (`gyan.dev`) essentials build (`ffmpeg.exe`, licensed under the **GNU General Public License v3.0 (GPL v3)**) on first launch into `%APPDATA%\CCMediaConverter\bin\ffmpeg.exe` with SHA-256 verification. `CCMediaConverter.exe` invokes FFmpeg strictly as a separate subprocess, and does not redistribute the FFmpeg binary inside the `.exe`, so this project's own source code and standalone executable remain under the MIT License.
   - GPL v3 License: [gnu.org/licenses/gpl-3.0.html](https://www.gnu.org/licenses/gpl-3.0.html)
   - FFmpeg Source Releases: [ffmpeg.org/download.html#releases](https://ffmpeg.org/download.html#releases)
   - FFmpeg Windows Build Repository: [github.com/GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg)
@@ -12,7 +12,6 @@ This project is licensed under the MIT License (see `LICENSE`), and relies on th
 - **CustomTkinter**: MIT License (Copyright (c) 2023 Tom Schimansky).
 - **darkdetect**: BSD-3-Clause License (Copyright (c) 2019 Alberto Sottile).
 - **packaging**: Apache-2.0 or BSD-2-Clause License (PyPA).
-- **imageio-ffmpeg**: BSD-2-Clause License.
 - **yt-dlp**: The Unlicense (Public Domain).
 - **Pillow (PIL Fork)**: MIT-CMU License.
 - **NumPy**: BSD-3-Clause License.
@@ -104,36 +103,6 @@ modification, are permitted provided that the following conditions are met:
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
 ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
 WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-### imageio-ffmpeg (BSD-2)
-
-```text
-BSD 2-Clause License
-
-Copyright (c) 2019-2025, imageio
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
 DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
 FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
 DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR

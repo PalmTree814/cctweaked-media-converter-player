@@ -1056,7 +1056,7 @@
       <div class="nav-right">
         <a class="version-pill" id="releasePill" href="https://github.com/PalmTree814/cctweaked-media-converter-player/releases/latest" target="_blank" rel="noopener noreferrer">
           <span class="dot"></span>
-          <span id="releaseTag">v1.2.2</span>
+          <span id="releaseTag">v1.2.3</span>
         </a>
         <a class="btn btn-primary btn-sm" href="https://github.com/PalmTree814/cctweaked-media-converter-player/releases/latest" target="_blank" rel="noopener noreferrer">Download</a>
         <button type="button" class="nav-toggle" id="mobileMenuBtn" aria-label="Toggle menu" aria-expanded="false">☰</button>
@@ -1237,7 +1237,7 @@
                   <span class="chip chip-green">No Python required</span>
                 </div>
               </div>
-              <p class="install-desc" style="margin-top:14px;">Download <code>CCMediaConverter.exe</code> from the latest GitHub Release and double-click to convert local files, clipboard images, or URLs straight into your Minecraft save folder.</p>
+              <p class="install-desc" style="margin-top:14px;">Download <code>CCMediaConverter.exe</code> from the latest GitHub Release and double-click to convert local files, clipboard images, or URLs straight into your Minecraft save folder. Uses system <code>ffmpeg</code> or auto-downloads official FFmpeg (SHA-256 verified) on first launch.</p>
             </div>
             <div style="display:flex; flex-direction:column; gap:10px;">
               <a class="btn btn-primary btn-block" href="https://github.com/PalmTree814/cctweaked-media-converter-player/releases/latest" target="_blank" rel="noopener noreferrer">Download Latest Release</a>
@@ -1627,7 +1627,7 @@
               <span>Do I need Python installed to use CC Media Converter?</span>
               <span class="faq-icon">+</span>
             </button>
-            <div class="faq-a">No. Download <code>CCMediaConverter.exe</code> from the latest GitHub Release on Windows and run it directly — it bundles the runtime and UI. Python 3.10+ is only needed if you prefer running from source.</div>
+            <div class="faq-a">No. Download <code>CCMediaConverter.exe</code> from the latest GitHub Release on Windows and run it directly — it bundles the Python runtime and UI, and automatically downloads official FFmpeg (with SHA-256 verification) on first launch if not already in <code>PATH</code>. Python 3.10+ is only needed if you prefer running from source.</div>
           </div>
 
           <div class="faq-item">
@@ -1731,7 +1731,7 @@
         });
       });
 
-      // Live GitHub release tag (graceful fallback to v1.2.2)
+      // Live GitHub release tag (graceful fallback to v1.2.3)
       fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {

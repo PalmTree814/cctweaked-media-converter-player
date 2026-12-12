@@ -36,7 +36,7 @@ jobs:
         run: python cc_media_converter.py --self-test
 
       - name: Build Windows executable
-        run: pyinstaller --noconfirm CCMediaConverter.spec
+        run: python build_exe.py
 
       - name: Generate SHA256 checksums
         shell: pwsh
@@ -64,7 +64,7 @@ jobs:
           Built automatically via GitHub Actions on ``windows-latest`` directly from this repository's source code.
 
           ### Included Downloads
-          - **``CCMediaConverter.exe``** — Standalone Windows desktop converter (includes bundled FFmpeg, CustomTkinter, Pillow, NumPy, and yt-dlp).
+          - **``CCMediaConverter.exe``** — Lightweight standalone Windows desktop converter (CustomTkinter, Pillow, NumPy, and yt-dlp; uses system FFmpeg in ``PATH`` or automatically downloads official GyanD/codexffmpeg with SHA-256 verification on first launch).
           - **``startup.lua``** — In-game Lua media player for CC:Tweaked Advanced Computers (touchscreen UI, terminal commands, optional 3-strip Ambilight / Rainbow LEDs).
           - **``speaker_startup.lua``** — Optional wireless audio receiver script for remote CC:Tweaked Speaker Computers (channel 4242).
           - **``THIRD_PARTY_NOTICES.md``** — License & legal notices for bundled third-party components.

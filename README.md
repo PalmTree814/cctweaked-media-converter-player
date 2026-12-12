@@ -73,7 +73,7 @@
 
 1. Go to the **[Latest Release](https://github.com/PalmTree814/cctweaked-media-converter-player/releases/latest)**.
 2. Download **`CCMediaConverter.exe`** (desktop converter) and **`startup.lua`** (CC:Tweaked player).
-3. Double-click **`CCMediaConverter.exe`** to start converting right away, and drop **`startup.lua`** into your CC:Tweaked computer folder.
+3. Double-click **`CCMediaConverter.exe`** to start converting right away, and drop **`startup.lua`** into your CC:Tweaked computer folder. On first launch, if `ffmpeg` is not already in `PATH`, the app automatically downloads the official `GyanD/codexffmpeg` binary with SHA-256 verification into `%APPDATA%\CCMediaConverter\bin\ffmpeg.exe` in the background (subsequent launches are instant).
 
 ### Option B: Run from Python Source
 
@@ -163,10 +163,10 @@ You can play audio either directly from the main computer or wirelessly across m
 
 ```bash
 pip install pyinstaller
-pyinstaller CCMediaConverter.spec
+python build_exe.py
 ```
 
-The standalone executable is created at `dist/CCMediaConverter.exe`. If you redistribute a compiled binary that bundles FFmpeg, make sure to follow the FFmpeg license requirements noted in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+The lightweight self-caching standalone executable is created at `dist/CCMediaConverter.exe` without bundling FFmpeg inside the `.exe` (unpacks its runtime once into `%LOCALAPPDATA%\CCMediaConverter\` for ~1–2 s subsequent launches; FFmpeg is used from `PATH` or downloaded on first launch with SHA-256 verification). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party dependency licenses.
 
 </details>
 

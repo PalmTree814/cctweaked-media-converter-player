@@ -1,7 +1,6 @@
 customtkinter>=5.2
 numpy>=1.24
 Pillow>=10.0
-imageio-ffmpeg>=0.5
 yt-dlp>=2024.1.1
 
 # Optional: for building a standalone Windows executable

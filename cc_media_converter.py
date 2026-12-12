@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ctypes
 import os
 
@@ -18,19 +20,17 @@ import tkinter as tk
 import unicodedata
 import urllib.parse
 import urllib.request
+import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-import imageio_ffmpeg
-import numpy as np
-from PIL import Image, ImageEnhance, ImageGrab, ImageTk
-
 
 class ConversionCancelled(Exception):
     pass
+
 
 DEFAULT_OUT_DIR = os.environ.get("CC_OUTPUT_DIR", str(Path.cwd() / "output"))
 POCKET_OUT_DIR = os.environ.get("CC_POCKET_DIR", "")
@@ -39,12 +39,229 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".wma"}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-HEX_LUT = np.frombuffer(b"0123456789abcdef", dtype=np.uint8)
-HEX_INV_LUT = np.zeros(256, dtype=np.uint8)
-for _i, _ch in enumerate(b"0123456789abcdef"):
-    HEX_INV_LUT[_ch] = _i
-PAL_RANGE = np.arange(16, dtype=np.uint8)
-BIT_WEIGHTS = np.array([1, 2, 4, 8, 16, 32], dtype=np.uint8)
+FFMPEG_RELEASE_VERSION = "9.1"
+FFMPEG_ZIP_URL = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+FFMPEG_ZIP_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+
+# Lazily loaded heavy libraries & lookup tables (warmed up in background after GUI renders)
+np = None
+Image = None
+ImageEnhance = None
+ImageGrab = None
+ImageTk = None
+
+HEX_LUT = None
+HEX_INV_LUT = None
+PAL_RANGE = None
+BIT_WEIGHTS = None
+_RGB_WEIGHTS = None
+_BAYER_BASE = None
+_PAIR_I = None
+_PAIR_J = None
+
+_MEDIA_LIBS_LOCK = threading.Lock()
+_MEDIA_LIBS_READY = threading.Event()
+_YT_DLP_READY = threading.Event()
+
+_FFMPEG_LOCK = threading.Lock()
+_FFMPEG_PATH_CACHE: str | None = None
+_FFMPEG_PROGRESS_LISTENERS: list = []
+
+
+def _appdata_dir() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "CCMediaConverter"
+
+
+def ensure_media_libs() -> None:
+    """Lazily import numpy & Pillow and initialize lookup tables (thread-safe)."""
+    if _MEDIA_LIBS_READY.is_set():
+        return
+    global np, Image, ImageEnhance, ImageGrab, ImageTk
+    global HEX_LUT, HEX_INV_LUT, PAL_RANGE, BIT_WEIGHTS
+    global _RGB_WEIGHTS, _BAYER_BASE, _PAIR_I, _PAIR_J
+    with _MEDIA_LIBS_LOCK:
+        if _MEDIA_LIBS_READY.is_set():
+            return
+        import numpy as _np
+        from PIL import Image as _Image
+        from PIL import ImageEnhance as _ImageEnhance
+        from PIL import ImageGrab as _ImageGrab
+        from PIL import ImageTk as _ImageTk
+
+        np = _np
+        Image = _Image
+        ImageEnhance = _ImageEnhance
+        ImageGrab = _ImageGrab
+        ImageTk = _ImageTk
+
+        HEX_LUT = _np.frombuffer(b"0123456789abcdef", dtype=_np.uint8)
+        HEX_INV_LUT = _np.zeros(256, dtype=_np.uint8)
+        for _i, _ch in enumerate(b"0123456789abcdef"):
+            HEX_INV_LUT[_ch] = _i
+        PAL_RANGE = _np.arange(16, dtype=_np.uint8)
+        BIT_WEIGHTS = _np.array([1, 2, 4, 8, 16, 32], dtype=_np.uint8)
+        _RGB_WEIGHTS = _np.array([1.4142135, 2.0, 1.7320508], dtype=_np.float32)
+        _BAYER_BASE = (
+            _np.array(
+                [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]],
+                dtype=_np.float32,
+            )
+            / 16.0
+            - 0.5
+        )
+        _PAIR_I, _PAIR_J = _np.triu_indices(6, k=1)
+        _MEDIA_LIBS_READY.set()
+
+
+def _find_existing_ffmpeg() -> str | None:
+    """Return an existing local ffmpeg executable path if already available."""
+    global _FFMPEG_PATH_CACHE
+    if _FFMPEG_PATH_CACHE and Path(_FFMPEG_PATH_CACHE).is_file():
+        return _FFMPEG_PATH_CACHE
+
+    local_bin = _appdata_dir() / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if local_bin.is_file() and local_bin.stat().st_size > 1_000_000:
+        _FFMPEG_PATH_CACHE = str(local_bin)
+        return _FFMPEG_PATH_CACHE
+
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        _FFMPEG_PATH_CACHE = sys_ff
+        return _FFMPEG_PATH_CACHE
+
+    try:
+        import imageio_ffmpeg as _iio_ff  # optional dev fallback
+
+        cand = _iio_ff.get_ffmpeg_exe()
+        if cand and Path(cand).is_file():
+            _FFMPEG_PATH_CACHE = cand
+            return _FFMPEG_PATH_CACHE
+    except Exception:
+        pass
+    return None
+
+
+def _notify_ffmpeg_status(text: str, pct: float | None = None) -> None:
+    for cb in list(_FFMPEG_PROGRESS_LISTENERS):
+        try:
+            cb(text, pct)
+        except Exception:
+            pass
+
+
+def ensure_ffmpeg(status_cb=None, cancel_event: threading.Event | None = None) -> str:
+    """Locate FFmpeg or download official GyanD/codexffmpeg essentials with SHA-256 verification."""
+    global _FFMPEG_PATH_CACHE
+    existing = _find_existing_ffmpeg()
+    if existing:
+        return existing
+
+    if status_cb is not None:
+        _FFMPEG_PROGRESS_LISTENERS.append(status_cb)
+    try:
+        with _FFMPEG_LOCK:
+            existing = _find_existing_ffmpeg()
+            if existing:
+                return existing
+
+            if os.name != "nt":
+                raise RuntimeError("FFmpeg not found in PATH. Please install ffmpeg and try again.")
+
+            bin_dir = _appdata_dir() / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            target_exe = bin_dir / "ffmpeg.exe"
+            tmp_zip = bin_dir / f"ffmpeg-{FFMPEG_RELEASE_VERSION}.zip.tmp"
+            tmp_exe = bin_dir / "ffmpeg.exe.tmp"
+
+            _notify_ffmpeg_status("Downloading FFmpeg (first launch)...", 0.0)
+            req = urllib.request.Request(
+                FFMPEG_ZIP_URL,
+                headers={"User-Agent": "CCMediaConverter"},
+            )
+            hasher = hashlib.sha256()
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp, tmp_zip.open("wb") as out_f:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    last_pct = -1
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ConversionCancelled("FFmpeg download cancelled.")
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        hasher.update(chunk)
+                        done += len(chunk)
+                        if total > 0:
+                            pct = min(99, int((done / total) * 100))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _notify_ffmpeg_status(f"Downloading FFmpeg (first launch): {pct}%", float(pct))
+
+                digest = hasher.hexdigest().lower()
+                if digest != FFMPEG_ZIP_SHA256:
+                    raise RuntimeError(
+                        f"FFmpeg SHA-256 verification failed.\nExpected: {FFMPEG_ZIP_SHA256}\nActual:   {digest}"
+                    )
+
+                _notify_ffmpeg_status("Extracting FFmpeg...", 99.0)
+                with zipfile.ZipFile(tmp_zip, "r") as zf:
+                    ff_member = next(
+                        (
+                            name
+                            for name in zf.namelist()
+                            if name.lower().endswith("/bin/ffmpeg.exe") or name.lower() == "ffmpeg.exe"
+                        ),
+                        None,
+                    )
+                    if ff_member is None:
+                        raise RuntimeError("ffmpeg.exe not found inside downloaded archive.")
+                    with zf.open(ff_member, "r") as src_f, tmp_exe.open("wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f, length=262144)
+
+                os.replace(tmp_exe, target_exe)
+                _FFMPEG_PATH_CACHE = str(target_exe)
+                _notify_ffmpeg_status("FFmpeg ready.", 100.0)
+                return _FFMPEG_PATH_CACHE
+            finally:
+                tmp_zip.unlink(missing_ok=True)
+                tmp_exe.unlink(missing_ok=True)
+    finally:
+        if status_cb is not None:
+            try:
+                _FFMPEG_PROGRESS_LISTENERS.remove(status_cb)
+            except ValueError:
+                pass
+
+
+def _warmup_background(on_libs_ready=None, on_ffmpeg_status=None) -> None:
+    """Warm up numpy/PIL, yt-dlp, and FFmpeg on a background daemon thread."""
+    try:
+        ensure_media_libs()
+    except Exception:
+        pass
+    if on_libs_ready is not None:
+        try:
+            on_libs_ready()
+        except Exception:
+            pass
+    try:
+        import yt_dlp  # noqa: F401
+    except Exception:
+        pass
+    finally:
+        _YT_DLP_READY.set()
+    if _find_existing_ffmpeg() is None:
+        try:
+            ensure_ffmpeg(status_cb=on_ffmpeg_status)
+        except Exception:
+            if on_ffmpeg_status is not None:
+                try:
+                    on_ffmpeg_status("FFmpeg download pending (will retry on convert).", None)
+                except Exception:
+                    pass
 
 
 def sanitize_name(stem: str) -> str:
@@ -190,15 +407,20 @@ def download_url_media(url: str, progress_cb=None, cancel_event: threading.Event
         "no_warnings": True,
         "noprogress": True,
         "no_color": True,
-        "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
+        "ffmpeg_location": ensure_ffmpeg(
+            status_cb=(lambda txt, pct: progress_cb(pct or 0, 100, txt)) if progress_cb is not None else None,
+            cancel_event=cancel_event,
+        ),
         "progress_hooks": [_hook],
     }
     if js_runtimes:
         base_opts["js_runtimes"] = js_runtimes
         base_opts["remote_components"] = ["ejs:github"]
 
-    # Optional user-provided cookies.txt (next to app or in %APPDATA%\CCMediaConverter)
+    # Optional user-provided cookies.txt (next to launcher/app or in %APPDATA%\CCMediaConverter)
+    launcher_dir = os.environ.get("CC_LAUNCHER_DIR", "").strip()
     cookie_candidates = [
+        *([Path(launcher_dir) / "cookies.txt"] if launcher_dir else []),
         Path(sys.executable).resolve().parent / "cookies.txt",
         Path(__file__).resolve().parent / "cookies.txt",
         Path(os.environ.get("APPDATA") or str(Path.home())) / "CCMediaConverter" / "cookies.txt",
@@ -298,6 +520,7 @@ def download_url_media(url: str, progress_cb=None, cancel_event: threading.Event
 
 
 def load_clipboard_source(root: tk.Tk) -> tuple[str, str] | None:
+    ensure_media_libs()
     try:
         clip = ImageGrab.grabclipboard()
     except Exception:
@@ -345,17 +568,7 @@ def _pad_palette(raw_pal):
 QUANT_MODES = ["Best (K-means)", "Balanced (MedianCut)", "Fast (Octree)"]
 DITHER_MODES = ["Bayer (sharp)", "Subtle (dither)", "No dithering"]
 
-_RGB_WEIGHTS = np.array([1.4142135, 2.0, 1.7320508], dtype=np.float32)
-_BAYER_BASE = (
-    np.array(
-        [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]],
-        dtype=np.float32,
-    )
-    / 16.0
-    - 0.5
-)
 _BAYER_CACHE: dict[tuple[int, int, float], np.ndarray] = {}
-_PAIR_I, _PAIR_J = np.triu_indices(6, k=1)
 
 
 def parse_timecode(text: str) -> float | None:
@@ -509,6 +722,7 @@ def _reconstruct_teletext_rgb(mask: np.ndarray, fg: np.ndarray, bg: np.ndarray, 
 
 
 def decode_teletext_to_rgb(frame_bytes: bytes, pal_rgb: np.ndarray, w: int, h: int) -> np.ndarray:
+    ensure_media_libs()
     raw = np.frombuffer(frame_bytes, dtype=np.uint8).reshape(h, w * 3)
     mask = raw[:, :w] - 128
     fg = HEX_INV_LUT[raw[:, w : 2 * w]]
@@ -517,6 +731,7 @@ def decode_teletext_to_rgb(frame_bytes: bytes, pal_rgb: np.ndarray, w: int, h: i
 
 
 def decode_dat_frames(dat_path: Path) -> tuple[list[np.ndarray], np.ndarray, int, int, int]:
+    ensure_media_libs()
     lines = dat_path.read_text(encoding="ascii").splitlines()
     parts = lines[0].split()
     w, h = int(parts[0]), int(parts[1])
@@ -763,7 +978,11 @@ def _video_vf_chain(fps_arg: str, pw: int, ph: int, stretch: bool, color_mode: s
 
 
 def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stretch: bool, on_progress, gain_mode: str = "Auto (loud)", denoise: str | bool = "Strong (clean)", per_frame_palette: bool = True, color_mode: str = "Vivid +25%", quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", start_sec: float | None = None, end_sec: float | None = None, cancel_event: threading.Event | None = None, w: int = 164, h: int = 81):
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ensure_media_libs()
+    ffmpeg = ensure_ffmpeg(
+        status_cb=(lambda txt, pct: on_progress(pct or 0, 100, txt)) if on_progress is not None else None,
+        cancel_event=cancel_event,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     fps = 20
     hdr_size = _bin_header_size(w, h)
@@ -880,6 +1099,7 @@ def convert_video(src: Path, out_dir: Path, name: str, include_audio: bool, stre
 
 
 def convert_gif(src: Path, out_dir: Path, name: str, stretch: bool, on_progress, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%", cancel_event: threading.Event | None = None, w: int = 164, h: int = 81):
+    ensure_media_libs()
     out_dir.mkdir(parents=True, exist_ok=True)
     pw, ph = w * 2, h * 3
 
@@ -936,6 +1156,7 @@ def convert_gif(src: Path, out_dir: Path, name: str, stretch: bool, on_progress,
 
 
 def convert_image(src_or_img, out_dir: Path, name: str, w: int, h: int, stretch: bool, on_progress, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%"):
+    ensure_media_libs()
     out_dir.mkdir(parents=True, exist_ok=True)
     pw, ph = w * 2, h * 3
     on_progress(30, 100, "Converting image...")
@@ -962,7 +1183,10 @@ def convert_image(src_or_img, out_dir: Path, name: str, w: int, h: int, stretch:
 
 
 def convert_audio(src: Path, out_dir: Path, name: str, on_progress, gain_mode: str = "Auto (loud)", denoise: str | bool = "Strong (clean)", start_sec: float | None = None, end_sec: float | None = None, cancel_event: threading.Event | None = None):
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg = ensure_ffmpeg(
+        status_cb=(lambda txt, pct: on_progress(pct or 0, 100, txt)) if on_progress is not None else None,
+        cancel_event=cancel_event,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     audio_out = out_dir / f"{name}.dfpwm"
     pre_ss, post_t, _ = _trim_args(start_sec, end_sec)
@@ -1023,7 +1247,8 @@ def _render_short_video_preview(
     w: int = 164,
     h: int = 81,
 ) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ensure_media_libs()
+    ffmpeg = ensure_ffmpeg()
     fps = 20
     pw, ph = w * 2, h * 3
     frame_px = pw * ph
@@ -1120,7 +1345,7 @@ def _render_short_audio_preview(
     gain_mode: str = "Auto (loud)",
     denoise: str | bool = "Strong (clean)",
 ) -> bytes | None:
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg = ensure_ffmpeg()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dfpwm = Path(tmp) / "preview.dfpwm"
         res = subprocess.run(
@@ -1154,6 +1379,7 @@ def _render_short_audio_preview(
 
 
 def _render_image_preview(src: Path, w: int, h: int, stretch: bool, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%") -> tuple[np.ndarray, np.ndarray]:
+    ensure_media_libs()
     pw, ph = w * 2, h * 3
     with Image.open(src) as im:
         canvas = _apply_color_mode_pil(_fit_rgb(im, pw, ph, stretch), color_mode)
@@ -1165,6 +1391,7 @@ def _render_image_preview(src: Path, w: int, h: int, stretch: bool, quant_mode: 
 
 
 def _render_gif_preview(src: Path, stretch: bool, max_frames: int = 100, quant_mode: str = "Best (K-means)", dither_mode: str = "Bayer (sharp)", color_mode: str = "Vivid +25%", w: int = 164, h: int = 81) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
+    ensure_media_libs()
     pw, ph = w * 2, h * 3
     frames: list[Image.Image] = []
     with Image.open(src) as im:
@@ -1203,10 +1430,12 @@ def _render_gif_preview(src: Path, stretch: bool, max_frames: int = 100, quant_m
 
 
 def run_self_test():
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ensure_media_libs()
+    assert len(FFMPEG_ZIP_SHA256) == 64
+    ffmpeg = ensure_ffmpeg()
     res = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, creationflags=NO_WINDOW)
     if res.returncode != 0:
-        raise RuntimeError("Bundled ffmpeg -version failed")
+        raise RuntimeError("ffmpeg -version failed")
     with tempfile.TemporaryDirectory() as tmp:
         img = Image.new("RGB", (64, 64), (200, 100, 50))
         convert_image(img, Path(tmp), "test", 164, 81, True, lambda *_: None)
@@ -1332,7 +1561,7 @@ def list_audio_output_devices() -> list[tuple[int, str]]:
 
 
 def _decode_dfpwm_to_pcm(dfpwm_path: Path) -> bytes:
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg = ensure_ffmpeg()
     res = subprocess.run(
         [ffmpeg, "-v", "error", "-f", "dfpwm", "-ar", "48000", "-ac", "1", "-i", str(dfpwm_path), "-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1"],
         capture_output=True,
@@ -1554,6 +1783,7 @@ def _update_palette_canvas(canvas: tk.Canvas, rect_ids: list[int], pal_rgb: np.n
 
 
 def open_bin_preview(parent: tk.Tk, bin_path: Path, audio_path: Path | None = None):
+    ensure_media_libs()
     fh = bin_path.open("rb")
     parsed = _read_bin_header(fh)
     if parsed is None:
@@ -1953,6 +2183,7 @@ def open_dfpwm_preview(parent: tk.Tk, dfpwm_path: Path):
 
 
 def open_dat_preview(parent: tk.Tk, dat_path: Path):
+    ensure_media_libs()
     try:
         frames, pal_rgb, w, h, delay_ms = decode_dat_frames(dat_path)
     except Exception as exc:
@@ -2027,7 +2258,7 @@ def open_short_preview(
         try:
             key = hashlib.sha1(f"{src_path}|{gain_mode}|{denoise}".encode("utf-8")).hexdigest()[:12]
             tmp_dfpwm = _get_url_cache_dir() / f"audio_{key}.dfpwm"
-            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            ffmpeg = ensure_ffmpeg()
             res = subprocess.run(
                 [ffmpeg, "-y", "-i", str(src_path), "-vn", *audio_filter_args(gain_mode, denoise), "-ac", "1", "-ar", "48000", "-c:a", "dfpwm", "-f", "dfpwm", str(tmp_dfpwm)],
                 capture_output=True,
@@ -2200,7 +2431,7 @@ def open_short_preview(
                     rendered, fps = _render_gif_preview(src_path, stretch, quant_mode=quant_mode, dither_mode=dither_mode, color_mode=color_mode, w=w, h=h)
                 else:
                     if state["dur"] <= 0.0:
-                        state["dur"] = _probe_video_duration(imageio_ffmpeg.get_ffmpeg_exe(), src_path)
+                        state["dur"] = _probe_video_duration(ensure_ffmpeg(), src_path)
                     if with_audio:
                         with ThreadPoolExecutor(max_workers=2) as ex:
                             f_vid = ex.submit(_render_short_video_preview, src_path, start_sec, 5.0, stretch, per_frame, color_mode, quant_mode, dither_mode, w, h)
@@ -2367,6 +2598,7 @@ def launch_gui():
     trim_to_var = tk.StringVar()
     status_var = tk.StringVar(value="Select a file, paste a URL, or press Ctrl+V / Clipboard.")
     cancel_event = threading.Event()
+    busy_state = [False]
 
     def persist_output_dir():
         val = out_var.get().strip()
@@ -2419,6 +2651,7 @@ def launch_gui():
             save_settings({"output_dir": p})
 
     def paste_from_clipboard(require_media: bool = False) -> bool:
+        ensure_media_libs()
         if require_media and isinstance(root.focus_get(), (tk.Entry, ttk.Entry)):
             try:
                 clip = ImageGrab.grabclipboard()
@@ -2450,17 +2683,22 @@ def launch_gui():
     hdr.columnconfigure(1, weight=1)
 
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    icon_img = None
-    for cand in (base_dir / "assets" / "icon.png", base_dir / "assets" / "icon.ico"):
-        if cand.is_file():
-            try:
-                pil_ic = Image.open(cand).convert("RGBA")
-                icon_img = ctk.CTkImage(light_image=pil_ic, dark_image=pil_ic, size=(36, 36))
-                break
-            except Exception:
-                pass
-    if icon_img is not None:
-        ctk.CTkLabel(hdr, text="", image=icon_img).grid(row=0, column=0, padx=(0, 10), sticky="w")
+    icon_lbl = ctk.CTkLabel(hdr, text="", width=36, height=36)
+    icon_lbl.grid(row=0, column=0, padx=(0, 10), sticky="w")
+    icon_holder = [None]
+
+    def _load_header_icon():
+        if not root.winfo_exists():
+            return
+        for cand in (base_dir / "assets" / "icon.png", base_dir / "assets" / "icon.ico"):
+            if cand.is_file():
+                try:
+                    pil_ic = Image.open(cand).convert("RGBA")
+                    icon_holder[0] = ctk.CTkImage(light_image=pil_ic, dark_image=pil_ic, size=(36, 36))
+                    icon_lbl.configure(image=icon_holder[0])
+                    break
+                except Exception:
+                    pass
 
     title_box = ctk.CTkFrame(hdr, fg_color="transparent")
     title_box.grid(row=0, column=1, sticky="w")
@@ -2723,6 +2961,7 @@ def launch_gui():
         root.after(0, lambda: (pbar.set(frac), status_var.set(text)))
 
     def set_busy(busy: bool):
+        busy_state[0] = busy
         st = "disabled" if busy else "normal"
         btn_go.configure(state=st)
         btn_preview.configure(state=st)
@@ -2771,6 +3010,20 @@ def launch_gui():
         if not src_path.is_file():
             messagebox.showerror("Error", "Select a valid source file or enter a URL.")
             return
+        if not _MEDIA_LIBS_READY.is_set():
+            set_busy(True)
+            status_var.set("Loading media libraries...")
+
+            def _wait_and_preview():
+                try:
+                    ensure_media_libs()
+                    root.after(0, lambda: (set_busy(False), status_var.set("Ready."), open_short_preview(root, src_path, stretch_var.get(), per_frame_var.get(), color_var.get(), mon_w, mon_h, quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())))
+                except Exception as exc:
+                    err_txt = str(exc)
+                    root.after(0, lambda: (set_busy(False), status_var.set("Error."), messagebox.showerror("Error", err_txt)))
+
+            threading.Thread(target=_wait_and_preview, daemon=True).start()
+            return
         open_short_preview(root, src_path, stretch_var.get(), per_frame_var.get(), color_var.get(), mon_w, mon_h, quant_var.get(), dither_var.get(), audio_var.get(), gain_var.get(), denoise_var.get())
 
     def show_done_dialog(msg: str, out_file: Path | None):
@@ -2816,6 +3069,9 @@ def launch_gui():
 
         def worker():
             try:
+                if not _MEDIA_LIBS_READY.is_set():
+                    set_progress(0, 100, "Loading media libraries...")
+                    ensure_media_libs()
                 msg, out_file = task_fn()
                 root.after(0, lambda: (pbar.set(1.0), status_var.set(msg), set_busy(False), show_done_dialog(msg, out_file)))
             except ConversionCancelled:
@@ -2884,6 +3140,22 @@ def launch_gui():
     btn_cancel.configure(command=on_cancel)
     btn_preview.configure(command=on_preview)
     btn_go.configure(command=on_convert)
+
+    def _on_bg_ffmpeg_status(txt: str, _pct: float | None = None):
+        if not busy_state[0] and root.winfo_exists():
+            root.after(0, lambda t=txt: (not busy_state[0]) and status_var.set(t))
+
+    def _start_warmup():
+        threading.Thread(
+            target=_warmup_background,
+            kwargs={
+                "on_libs_ready": lambda: root.winfo_exists() and root.after(0, _load_header_icon),
+                "on_ffmpeg_status": _on_bg_ffmpeg_status,
+            },
+            daemon=True,
+        ).start()
+
+    root.after(10, _start_warmup)
     root.mainloop()
 
 
