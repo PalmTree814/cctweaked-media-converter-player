@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 200" width="1200" height="200">
+  <rect width="1200" height="200" rx="14" fill="#0d1117" stroke="#2d3544" stroke-width="1.5"/>
+
+  <g font-family="Segoe UI, -apple-system, Helvetica, Arial, sans-serif">
+    <g transform="translate(28, 30)">
+      <rect width="250" height="140" rx="10" fill="#161b26" stroke="#3b82f6" stroke-opacity="0.7" stroke-width="1.5"/>
+      <rect x="16" y="16" width="28" height="24" rx="6" fill="#1d4ed8"/>
+      <text x="30" y="33" fill="#ffffff" font-size="13" font-weight="700" text-anchor="middle">1</text>
+      <text x="54" y="33" fill="#f8fafc" font-size="15" font-weight="700">Input Media</text>
+      <text x="16" y="66" fill="#94a3b8" font-size="12.5">• Local MP4, MKV, GIF, PNG, MP3</text>
+      <text x="16" y="90" fill="#94a3b8" font-size="12.5">• Direct URLs &amp; YouTube (yt-dlp)</text>
+      <text x="16" y="114" fill="#94a3b8" font-size="12.5">• Clipboard paste (Ctrl+V)</text>
+    </g>
+
+    <path d="M 288 100 L 314 100" stroke="#3b82f6" stroke-width="3" stroke-linecap="round"/>
+    <polygon points="312,93 324,100 312,107" fill="#3b82f6"/>
+
+    <g transform="translate(328, 30)">
+      <rect width="250" height="140" rx="10" fill="#161b26" stroke="#8b5cf6" stroke-opacity="0.7" stroke-width="1.5"/>
+      <rect x="16" y="16" width="28" height="24" rx="6" fill="#7c3aed"/>
+      <text x="30" y="33" fill="#ffffff" font-size="13" font-weight="700" text-anchor="middle">2</text>
+      <text x="54" y="33" fill="#f8fafc" font-size="15" font-weight="700">Encode &amp; Preview</text>
+      <text x="16" y="66" fill="#94a3b8" font-size="12.5">• 16-color K-means / MedianCut</text>
+      <text x="16" y="90" fill="#94a3b8" font-size="12.5">• Bayer dithering + 2×3 teletext</text>
+      <text x="16" y="114" fill="#94a3b8" font-size="12.5">• 48 kHz DFPWM + denoise/gain</text>
+    </g>
+
+    <path d="M 588 100 L 614 100" stroke="#8b5cf6" stroke-width="3" stroke-linecap="round"/>
+    <polygon points="612,93 624,100 612,107" fill="#8b5cf6"/>
+
+    <g transform="translate(628, 30)">
+      <rect width="250" height="140" rx="10" fill="#161b26" stroke="#06b6d4" stroke-opacity="0.7" stroke-width="1.5"/>
+      <rect x="16" y="16" width="28" height="24" rx="6" fill="#0891b2"/>
+      <text x="30" y="33" fill="#ffffff" font-size="13" font-weight="700" text-anchor="middle">3</text>
+      <text x="54" y="33" fill="#f8fafc" font-size="15" font-weight="700">CC:Tweaked Files</text>
+      <text x="16" y="66" fill="#94a3b8" font-size="12.5">• Video: name.bin + name.dfpwm</text>
+      <text x="16" y="90" fill="#94a3b8" font-size="12.5">• GIF / Image: name.dat</text>
+      <text x="16" y="114" fill="#94a3b8" font-size="12.5">• Saved right into computer/&lt;id&gt;</text>
+    </g>
+
+    <path d="M 888 100 L 914 100" stroke="#06b6d4" stroke-width="3" stroke-linecap="round"/>
+    <polygon points="912,93 924,100 912,107" fill="#06b6d4"/>
+
+    <g transform="translate(928, 30)">
+      <rect width="244" height="140" rx="10" fill="#161b26" stroke="#22c55e" stroke-opacity="0.7" stroke-width="1.5"/>
+      <rect x="16" y="16" width="28" height="24" rx="6" fill="#16a34a"/>
+      <text x="30" y="33" fill="#ffffff" font-size="13" font-weight="700" text-anchor="middle">4</text>
+      <text x="54" y="33" fill="#f8fafc" font-size="15" font-weight="700">Play In-Game</text>
+      <text x="16" y="66" fill="#94a3b8" font-size="12.5">• Tap [REFRESH] on Monitor</text>
+      <text x="16" y="90" fill="#94a3b8" font-size="12.5">• Synced Speakers / Wireless</text>
+      <text x="16" y="114" fill="#94a3b8" font-size="12.5">• Live Ambilight LED strips</text>
+    </g>
+  </g>
+</svg>
