@@ -1,0 +1,84 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run self-test
+        run: python cc_media_converter.py --self-test
+
+      - name: Build Windows executable
+        run: pyinstaller --noconfirm CCMediaConverter.spec
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          $exeHash = (Get-FileHash dist/CCMediaConverter.exe -Algorithm SHA256).Hash.ToLower()
+          $luaHash = (Get-FileHash computercraft/startup.lua -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  CCMediaConverter.exe"
+            "$luaHash  startup.lua"
+          ) | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          $notes = @"
+          ## CC Media Converter & Lua Player $tag
+
+          Built automatically via GitHub Actions on ``windows-latest`` directly from this repository's source code.
+
+          ### Included Downloads
+          - **``CCMediaConverter.exe``** — Standalone Windows desktop converter (includes bundled FFmpeg, Pillow, NumPy, and yt-dlp).
+          - **``startup.lua``** — In-game Lua media player for CC:Tweaked Advanced Computers (touchscreen UI, terminal commands, optional 3-strip Ambilight / Rainbow LEDs).
+          - **``THIRD_PARTY_NOTICES.md``** — License & legal notices for bundled third-party components.
+          - **``SHA256SUMS.txt``** — SHA-256 checksums for verifying downloads.
+
+          ### Quick Setup
+          1. Download **``CCMediaConverter.exe``** and run it (no Python required).
+          2. Copy **``startup.lua``** into ``<minecraft-save>/computercraft/computer/<id>/startup.lua``.
+          3. Point **Output folder** to that same computer folder, convert your media, and tap **``REFRESH``** on your CC:Tweaked monitor.
+          "@
+
+          gh release delete $tag --yes 2>$null
+          gh release create $tag `
+            dist/CCMediaConverter.exe `
+            computercraft/startup.lua `
+            THIRD_PARTY_NOTICES.md `
+            SHA256SUMS.txt `
+            --target $env:GITHUB_SHA `
+            --title "$tag — CC Media Converter & Lua Player" `
+            --notes $notes
